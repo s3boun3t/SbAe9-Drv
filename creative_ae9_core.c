@@ -41,9 +41,14 @@ MODULE_VERSION(CREATIVE_AE9_DRV_VERSION);
 
 #define CREATIVE_SUBSYS_ZXR_PCI	0x0033	/* ctHda.inf: SUBSYS_00331102 */
 
-/* The Z family is identified by the PCI subsystem set and confirmed by the
- * codec SSID; no per-slot configuration is needed.
- */
+/* Subsystem 0x0010 is shared with the Z. Only probe a selected slot. */
+static char *zxr;
+module_param(zxr, charp, 0444);
+MODULE_PARM_DESC(zxr, "Experimental ZxR takeover at this PCI address");
+
+static int ae9_ae7_opt;
+module_param_named(ae7, ae9_ae7_opt, int, 0444);
+MODULE_PARM_DESC(ae7, "Experimental AE-7 support: 0 off (default), 1 on, 2-5 test-kit aliases");
 
 static int zxr_bringup(struct creative_chip *chip);
 static int zxr_add_controls(struct creative_chip *chip);
@@ -258,25 +263,12 @@ DEFINE_SEQ_ATTRIBUTE(vlog_seq);
 /* PCI device ID table						  */
 /* ------------------------------------------------------------------ */
 /*
- * AE-9 only: 1102:0010 with subsystem 1102:0071. The AE-7 shares the device
- * ID (subsystem 0x0081) and is not in the table either: it is experimental
- * and opt-in (a driver_override and ae7=1), so nothing loads or binds this
- * driver on an AE-7 by itself. The AE-5 and AE-5 Plus are 1102:0012
- * (subsystems 0x0051, 0x0191), as are the Recon3D, Z and ZxR (in-tree
- * snd_hda_intel + ca0132). None of them may get the AE-9 bus reset, BAR2
- * set-up and Windows replay. The ZxR has a separate, opt-in probe path.
- *
- * Creative's CtxHda.inf also lists 1102:0012 with the AE-9 and AE-7
- * subsystems, but every AE-9 and AE-7 seen is 1102:0010. The INF's
- * DEV_0011/0013/0015 are HD-Audio codec IDs (HDAUDIO\FUNC_01&VEN_1102&...),
- * not PCI devices.
+ * AE-9 and the dedicated ZxR subsystem have PCI aliases. The AE-7
+ * and the shared Z-family subsystem still require explicit opt-in.
  */
 static const struct pci_device_id creative_ae9_pci_tbl[] = {
 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_CREATIVE, DEVICE_AE7_AE9,
 			 PCI_VENDOR_ID_CREATIVE, CREATIVE_SUBSYS_AE9),
-	  .driver_data = DEVICE_AE7_AE9 },
-	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_CREATIVE, DEVICE_AE7_AE9,
-			 PCI_VENDOR_ID_CREATIVE, CREATIVE_SUBSYS_AE7),
 	  .driver_data = DEVICE_AE7_AE9 },
 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_CREATIVE, DEVICE_Z_AE5,
 			 PCI_VENDOR_ID_CREATIVE, CREATIVE_SUBSYS_ZXR_PCI),
@@ -286,7 +278,7 @@ static const struct pci_device_id creative_ae9_pci_tbl[] = {
 MODULE_DEVICE_TABLE(pci, creative_ae9_pci_tbl);
 
 /*
- * Probe guard. The id_table matches the AE-9 alone, but a driver_override
+ * Probe guard. An explicit driver_override
  * (sysfs, or config/00-ae9-override.rules edited for another card) or a
  * new_id binds the driver to any PCI device. pci_match_device() then passes
  * pci_device_id_any (driver_data 0); until 0.12.16 that picked an all-zero
@@ -309,7 +301,11 @@ MODULE_DEVICE_TABLE(pci, creative_ae9_pci_tbl);
 
 static bool zxr_pci_match(const struct pci_dev *pdev)
 {
-	return creative_board_identify(pdev).kind == CREATIVE_BOARD_ZXR;
+	return pdev->vendor == PCI_VENDOR_ID_CREATIVE &&
+	       pdev->device == DEVICE_Z_AE5 &&
+	       pdev->subsystem_vendor == PCI_VENDOR_ID_CREATIVE &&
+	       (pdev->subsystem_device == 0x0010 ||
+		pdev->subsystem_device == CREATIVE_SUBSYS_ZXR_PCI);
 }
 static const struct creative_ae9_bar_layout *
 ae9_board_lookup(struct pci_dev *pdev, bool zxr_candidate)
@@ -319,12 +315,17 @@ ae9_board_lookup(struct pci_dev *pdev, bool zxr_candidate)
 	};
 	struct creative_board_ident id = creative_board_identify(pdev);
 
+	if (pdev->subsystem_vendor != PCI_VENDOR_ID_CREATIVE)
+		return NULL;
+
 	if (zxr_candidate) {
-		/*
-		 * The PCI subsystem says "Z family"; the codec SSID read in
-		 * zxr_identify() then confirms the ZxR (0x11020033) or
-		 * declines a plain Z with a clear message.
-		 */
+		/* Keep the slot restriction when set, including on 0x0033. */
+		if (zxr ? strcmp(zxr, pci_name(pdev)) :
+		    pdev->subsystem_device != CREATIVE_SUBSYS_ZXR_PCI) {
+			dev_info(&pdev->dev, "ZxR support not selected for this slot\n");
+			return NULL;
+		}
+		/* zxr_identify() must still confirm the codec subsystem ID. */
 		if (pci_resource_len(pdev, 0) < 0x4000 ||
 		    pci_resource_len(pdev, 2) < ae9_layout.ext_min_size ||
 		    !(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
@@ -346,7 +347,12 @@ ae9_board_lookup(struct pci_dev *pdev, bool zxr_candidate)
 			 "the AE-9 is 1102:0010 on every card seen; this 1102:0012 entry is untested, not claimed");
 		return NULL;
 
+	case CREATIVE_BOARD_ZXR:
+		return NULL;
+
 	case CREATIVE_BOARD_AE7:
+		if (ae9_ae7_opt <= 0)
+			return NULL;
 		if (pdev->device != DEVICE_AE7_AE9) {
 			dev_info(&pdev->dev, AE9_REFUSED, id.name, pdev->vendor,
 				 pdev->device, pdev->subsystem_vendor,

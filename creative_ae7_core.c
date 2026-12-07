@@ -8,8 +8,8 @@
 // the stream drain, the DSP health line, the "Card Answering" and "Driver
 // Health" controls) without exporting them.
 //
-// The AE-7 is auto-selected by its PCI ID (1102:0010/0081); no option is
-// needed. The test kits still use ae7_test for their levels.
+// The AE-7 requires driver_override and ae7=1. The test kits can
+// still select narrower levels with ae7_test.
 //
 
 #include "creative_ae7.h"
@@ -220,6 +220,8 @@ static int creative_ae7_bringup_check(struct creative_chip *chip, bool *do_reset
 	u32 id = creative_ext_readl(chip, AE7_BAR2_ID);
 	u32 rev = creative_ext_readl(chip, AE7_BAR2_REV);
 
+	if (ae9_ae7_opt < 1 || ae9_ae7_opt > AE7_OPT_MAX)
+		return -ENODEV;
 	ae9_ae7_mode = creative_ae7_level();
 	creative_ae7_defaults(chip);
 	*do_reset = bus_reset > 0;
