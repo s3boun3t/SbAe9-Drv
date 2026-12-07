@@ -629,8 +629,8 @@ static int zxr_jack_sample(struct creative_chip *chip, u8 nid,
  * zxr_mutex for the 20 ms debounce and a change reaches user space as an
  * ALSA notify. The notify itself runs after the mutex is dropped: a mixer
  * read holds controls_rwsem and then takes zxr_mutex, so notifying under
- * the mutex would invert that order. Cancelled at shutdown, when dsp_done
- * is already clear.
+ * the mutex would invert that order. The work is drained before the
+ * card and its controls are freed.
  */
 static void zxr_jack_work(struct work_struct *work)
 {
@@ -660,6 +660,18 @@ static void zxr_jack_work(struct work_struct *work)
 	mutex_unlock(&chip->zxr_mutex);
 	if (changed && kc && card)
 		snd_ctl_notify(card, SNDRV_CTL_EVENT_MASK_VALUE, &kc->id);
+}
+
+static void zxr_jack_start(struct creative_chip *chip)
+{
+	if (chip->zxr_jack_ctl && !READ_ONCE(chip->unloading))
+		queue_delayed_work(chip->wq, &chip->zxr_jack_work, 0);
+}
+
+static void zxr_cancel_works(struct creative_chip *chip)
+{
+	if (chip->zxr_jack_work.work.func)
+		cancel_delayed_work_sync(&chip->zxr_jack_work);
 }
 
 /* The PCM trigger runs in atomic context. Never hold this lock across HDA I/O. */
@@ -2305,8 +2317,6 @@ static int zxr_bringup(struct creative_chip *chip)
 		goto out;
 	WRITE_ONCE(chip->dsp_done, 1);
 	WRITE_ONCE(chip->suspended, false);
-	/* Sample the ACM jack now and keep polling so changes notify. */
-	queue_delayed_work(chip->wq, &chip->zxr_jack_work, 0);
 	/* The bring-up reset the DSP: put a requested hardware monitor back. */
 	zxr_monitor_sync(chip);
 	dev_info(chip->dev, "ZxR: %s, microphone %s\n",
@@ -2326,6 +2336,7 @@ static void zxr_shutdown(struct creative_chip *chip, const char *why)
 	unsigned int i;
 	int err = 0, mic_err, gain_err, mon_err;
 
+	zxr_cancel_works(chip);
 	/* Remove and probe unwind can reach here after snd_card_free(). */
 	if (chip->card) {
 		for (i = 0; i < chip->npcms; i++)
@@ -2408,12 +2419,11 @@ static void zxr_shutdown(struct creative_chip *chip, const char *why)
 		dev_warn(chip->dev, "ZxR: controller reset timed out (%d)\n", err);
 	dev_info(chip->dev, "ZxR: %s, bus mastering disabled\n", why);
 	mutex_unlock(&chip->zxr_mutex);
-	/* dsp_done is clear, so the poll cannot sample or re-arm itself. */
-	cancel_delayed_work_sync(&chip->zxr_jack_work);
 }
 
 static const struct ae9_board_ops zxr_ops = {
 	.pcm_init = creative_zxr_pcm_init,
+	.cancel_works = zxr_cancel_works,
 };
 
 const struct ae9_board ae9_board_zxr = {

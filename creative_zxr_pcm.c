@@ -336,6 +336,8 @@ static int zxr_pcm_close(struct snd_pcm_substream *substream)
 			chip->zxr_reneg_runtime = NULL;
 		WRITE_ONCE(chip->playback_substream, NULL);
 		mutex_unlock(&chip->zxr_mutex);
+		/* The worker can take zxr_mutex and still holds the old runtime. */
+		cancel_delayed_work_sync(&chip->spk_follow_work);
 	}
 	return 0;
 }

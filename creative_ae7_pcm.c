@@ -149,7 +149,8 @@ static int creative_ae7_pcm_close(struct snd_pcm_substream *substream)
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 
 	chip->substream = NULL;
-	chip->playback_substream = NULL;
+	WRITE_ONCE(chip->playback_substream, NULL);
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	return 0;
 }
 

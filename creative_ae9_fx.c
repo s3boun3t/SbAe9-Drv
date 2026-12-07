@@ -1544,16 +1544,24 @@ void creative_ae9_fx_spk_follow_work(struct work_struct *w)
 {
 	struct creative_chip *chip = container_of(to_delayed_work(w),
 						  struct creative_chip, spk_follow_work);
-	struct snd_pcm_substream *ss = chip->playback_substream;
+	struct snd_pcm_substream *ss;
+	unsigned int channels;
+	bool running;
 
 	if (READ_ONCE(chip->unloading))
 		return;
 
-	/* only a stream that's still there and running */
-	if (!ss || !ss->runtime || ss->runtime->state != SNDRV_PCM_STATE_RUNNING ||
-	    ss->runtime->channels != chip->spk_follow_ch)
+	/* All playback close callbacks drain this work before runtime free. */
+	ss = READ_ONCE(chip->playback_substream);
+	if (!ss)
 		return;
-	creative_ae9_fx_spk_follow(chip, chip->spk_follow_ch);
+	channels = READ_ONCE(chip->spk_follow_ch);
+	snd_pcm_stream_lock_irq(ss);
+	running = ss->runtime->state == SNDRV_PCM_STATE_RUNNING &&
+		  ss->runtime->channels == channels;
+	snd_pcm_stream_unlock_irq(ss);
+	if (running)
+		creative_ae9_fx_spk_follow(chip, channels);
 }
 
 void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channels)

@@ -51,6 +51,7 @@ module_param_named(ae7, ae9_ae7_opt, int, 0444);
 MODULE_PARM_DESC(ae7, "Experimental AE-7 support: 0 off (default), 1 on, 2-5 test-kit aliases");
 
 static int zxr_bringup(struct creative_chip *chip);
+static void zxr_jack_start(struct creative_chip *chip);
 static int zxr_add_controls(struct creative_chip *chip);
 static int zxr_add_playback_controls(struct creative_chip *chip);
 static void zxr_debugfs_init(struct creative_chip *chip);
@@ -5677,6 +5678,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	}
 
 	if (ae9_is_zxr(chip)) {
+		zxr_jack_start(chip);
 		zxr_debugfs_init(chip);
 		dev_info(chip->dev, "ZxR: ACM PCMs registered\n");
 		return 0;
@@ -6113,9 +6115,11 @@ static void creative_ae9_resume_work(struct work_struct *work)
 		ret = zxr_bringup(chip);
 		if (ret)
 			zxr_shutdown(chip, "resume failure");
-		else
+		else {
 			creative_hda_writel(chip, AZX_REG_INTCTL,
 					    AZX_INT_GLOBAL_EN);
+			zxr_jack_start(chip);
+		}
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 		return;
 	}
