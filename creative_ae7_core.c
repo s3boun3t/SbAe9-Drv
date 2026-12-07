@@ -8,22 +8,11 @@
 // the stream drain, the DSP health line, the "Card Answering" and "Driver
 // Health" controls) without exporting them.
 //
-// Opt-in: the id_table stays the AE-9's, so an AE-7 comes here only by a
-// driver_override (the opt-in udev rule, ae9-ae7-enable), and is run only
-// with the option ae7=1; with ae7=0 ae9_board_lookup() (core.c) refuses it.
+// The AE-7 is auto-selected by its PCI ID (1102:0010/0081); no option is
+// needed. The test kits still use ae7_test for their levels.
 //
 
 #include "creative_ae7.h"
-
-/*
- * ae7= (the probe guard reads it, the AE-7's bring-up sets its level from
- * it): 0 = an AE-7 sent here is refused, the default; 1 = run it; 2-5 =
- * the test kits' values (their levels: identify, DSP-mode stereo, 6
- * channels, Direct Mode; 5 = kit 8's), run as 1 with one log line.
- */
-int ae9_ae7_opt;
-module_param_named(ae7, ae9_ae7_opt, int, 0444);
-MODULE_PARM_DESC(ae7, "Sound Blaster AE-7, experimental: 0 = leave an AE-7 alone (default), 1 = run it (docs/AE7.md; ae9-ae7-enable sets it); 2-5 (test kits) = 1");
 
 /* the AE-7's level (AE7_MODE_*): set at each bring-up (creative_ae7_level()) */
 int ae9_ae7_mode;
@@ -231,13 +220,6 @@ static int creative_ae7_bringup_check(struct creative_chip *chip, bool *do_reset
 	u32 id = creative_ext_readl(chip, AE7_BAR2_ID);
 	u32 rev = creative_ext_readl(chip, AE7_BAR2_REV);
 
-	if (ae9_ae7_opt < 1 || ae9_ae7_opt > AE7_OPT_MAX) {
-		dev_err(chip->dev, "AE-7: ae7=%d is not a valid value (0 off, 1 on): leaving the card alone\n",
-			ae9_ae7_opt);
-		return -ENODEV;
-	}
-	if (!chip->ae7.inited && ae9_ae7_opt > 1)
-		dev_info(chip->dev, "ae7=%d is a test-kit value, treated as 1\n", ae9_ae7_opt);
 	ae9_ae7_mode = creative_ae7_level();
 	creative_ae7_defaults(chip);
 	*do_reset = bus_reset > 0;
@@ -1752,8 +1734,8 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 	static const char * const gain[] = { "Low", "Normal", "High" };
 	static const char * const filt[] = { "Fast", "Slow", "Minimum Phase" };
 
-	seq_printf(m, "board: Sound Blaster AE-7 (experimental, ae7=%d, level %d), BAR2+0x4 0x%08x, BAR2+0x8 0x%x (DAC row %u)\n",
-		   ae9_ae7_opt, ae9_ae7_mode, chip->bar2_id[2], chip->ae7.bar2_rev, chip->ae7.thd_row);
+	seq_printf(m, "board: Sound Blaster AE-7 (experimental, level %d), BAR2+0x4 0x%08x, BAR2+0x8 0x%x (DAC row %u)\n",
+		   ae9_ae7_mode, chip->bar2_id[2], chip->ae7.bar2_rev, chip->ae7.thd_row);
 	seq_printf(m, "AE-7: output %s (sent %d, pins %d), gain %s (sent %d), filter %s (sent %d), volume att 0x%02x%s (sent %d; speakers 0x%02x, headphones 0x%02x%s), DAC %s (gate refusals %u)%s, selects %u\n",
 		   chip->hu_output ? "headphones" : "speakers", chip->ae7.out_sent,
 		   chip->ae7.pins_state, gain[chip->ae7.gain % AE7_GAINS], chip->ae7.gain_sent,

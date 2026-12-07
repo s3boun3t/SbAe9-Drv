@@ -43,6 +43,8 @@ struct zxr_outfx_param {
  * sent as that base delay for those four, not as no delay.
  */
 #define ZXR_SPK_CHANNELS	6
+/* Windows always writes eight channel slots on the wire (side pair = 0). */
+#define ZXR_SPK_WIRE_CHANNELS	8
 #define ZXR_SOUND_CM_S		34029	/* cm/s, as the AE-9 uses */
 #define ZXR_SPK_DELAY_US	220	/* ZxR firmware default, center/LFE/rear */
 #define ZXR_SPK_LVL_MIN		(-12)	/* dB */
@@ -51,7 +53,7 @@ struct zxr_outfx_param {
 #define ZXR_SPK_XOVER_MIN	10	/* Hz, upstream float_xbass_xover_lookup */
 #define ZXR_SPK_XOVER_MAX	1000
 #define ZXR_SPK_XOVER_STEP	10
-#define ZXR_SPK_XOVER_DEF	90	/* upstream ZxR default (index 8) */
+#define ZXR_SPK_XOVER_DEF	80	/* Windows Gaming/Bass profile and cold boot */
 #define ZXR_SPK_LEVEL_FIRST	(ZXR_SCOUT + 1)
 #define ZXR_SPK_DIST_FIRST	(ZXR_SPK_LEVEL_FIRST + ZXR_SPK_CHANNELS)
 #define ZXR_SPK_REDIRECT	(ZXR_SPK_DIST_FIRST + ZXR_SPK_CHANNELS)
@@ -101,6 +103,9 @@ struct zxr_outfx {
 	s16 saved_sv_mode;
 	bool saved_eq_on;
 	s16 saved_eq[ZXR_EQ_VALUES];
+	/* Per-output X-Bass (0x96/17,18,19): Windows keeps separate sets. */
+	s16 xbass_spk[3];
+	s16 xbass_hp[3];
 };
 
 static const struct zxr_outfx_param zxr_outfx_params[] = {
@@ -244,15 +249,28 @@ static int zxr_outfx_init(struct creative_chip *chip)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(fx->settings.value); i++)
 		fx->settings.value[i] = zxr_outfx_params[i].initial;
-	/* Windows declares only the LFE full-range (PKEY_AudioEngine_
-	 * FullRangeSpeaker=0x8), so front and rear start small and their bass
-	 * is redirected. Keep both controls as user overrides. Bass redirect
-	 * off, 90 Hz crossover, 0 dB levels, 0 cm above the firmware delay.
+	/* Upstream's ZxR default keeps both pairs full-range (1/1): the
+	 * speaker-size requests 0x96/0x1a..0x1c then get 0.0 and a fresh card
+	 * does not redirect bass before the user changes a switch. The INF's
+	 * FullRangeSpeaker property is an endpoint/APO input, not a value for
+	 * these DSP requests. Keep both controls as user overrides. Bass
+	 * redirect off, 80 Hz crossover, 0 dB levels, 0 cm above the firmware
+	 * delay.
 	 */
 	fx->settings.spk.xover = ZXR_SPK_XOVER_DEF;
-	fx->settings.spk.full_range[0] = 0;
-	fx->settings.spk.full_range[1] = 0;
+	fx->settings.spk.full_range[0] = 1;
+	fx->settings.spk.full_range[1] = 1;
 	chip->zxr_speaker_cfg = ZXR_SPK_2_0;
+	/* Windows defaults: speakers 80 Hz/off/0.1, headphones 80 Hz/on/0.5. */
+	fx->xbass_spk[0] = 8;   /* 80 Hz */
+	fx->xbass_spk[1] = 0;   /* off */
+	fx->xbass_spk[2] = 10;  /* 0.1 */
+	fx->xbass_hp[0] = 8;    /* 80 Hz */
+	fx->xbass_hp[1] = 1;    /* on */
+	fx->xbass_hp[2] = 50;   /* 0.5 */
+	memcpy(&fx->settings.value[0x17],
+	       chip->zxr_output == ZXR_HEADPHONES ? fx->xbass_hp : fx->xbass_spk,
+	       sizeof(fx->xbass_hp));
 	chip->zxr_outfx = fx;
 	return 0;
 }
@@ -271,6 +289,42 @@ static unsigned int zxr_eq_preset(const struct zxr_outfx_state *fx)
 static bool zxr_outfx_on(const struct zxr_outfx_state *fx, unsigned int id)
 {
 	return fx->value[id] && (id == ZXR_EQ_SWITCH || fx->value[ZXR_SBX_MASTER]);
+}
+
+/*
+ * Per-output X-Bass: Windows keeps a separate set for speakers
+ * (80 Hz/off/0.1) and headphones (80 Hz/on/0.5) in 0x96/17,18,19.  The
+ * ALSA controls always read/write the current output's values; the output
+ * transition swaps the stored set.
+ */
+static void zxr_outfx_xbass_swap(struct creative_chip *chip, enum zxr_output from,
+			  enum zxr_output to)
+{
+	struct zxr_outfx *out = chip->zxr_outfx;
+	struct zxr_outfx_state *fx = &out->settings;
+
+	if (from == to)
+		return;
+	if (from == ZXR_HEADPHONES && to != ZXR_HEADPHONES) {
+		memcpy(out->xbass_hp, &fx->value[0x17], sizeof(out->xbass_hp));
+		memcpy(&fx->value[0x17], out->xbass_spk, sizeof(out->xbass_spk));
+	} else if (from != ZXR_HEADPHONES && to == ZXR_HEADPHONES) {
+		memcpy(out->xbass_spk, &fx->value[0x17], sizeof(out->xbass_spk));
+		memcpy(&fx->value[0x17], out->xbass_hp, sizeof(out->xbass_hp));
+	}
+}
+
+static int zxr_outfx_send_xbass(struct creative_chip *chip)
+{
+	const struct zxr_outfx_state *fx = &chip->zxr_outfx->settings;
+	int err;
+
+	err = zxr_effect_scp(chip, 0x96, 0x17,
+			     fx_f32((s32)fx->value[0x17] * 10, 1));
+	err = err ?: zxr_effect_scp(chip, 0x96, 0x18,
+				    fx_f32(fx->value[0x18], 1));
+	return err ?: zxr_effect_scp(chip, 0x96, 0x19,
+				     fx_f32(fx->value[0x19], 100));
 }
 
 /* Upstream ca0132_alt_select_out(): 2.0 with SBX off keeps the Windows
@@ -339,7 +393,9 @@ static u32 zxr_spk_delay_val(const struct zxr_speaker_state *spk, unsigned int i
  *
  * The DSP refuses the crossover (0x16) at boot, so a refusal there is
  * logged but does not fail the whole speaker setup (the AE-9 treats 0x16
- * the same way). Every other request must succeed.
+ * the same way). The polarity payload is still inferred and the sub boost
+ * is optional, so those refusals are logged too; the levels, delays and
+ * full-range requests must succeed.
  */
 static int zxr_speaker_tuning(struct creative_chip *chip,
 			      const struct zxr_outfx_state *state)
@@ -357,6 +413,11 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 		cfg = ZXR_SPK_2_0;
 	lfe = zxr_spk_has_lfe(cfg);
 
+	/*
+	 * Windows writes a six-channel block on the speaker path (the side
+	 * pair is only present in the headphone transition); see the factory
+	 * reset and Speakers captures.
+	 */
 	for (i = 0; i < ZXR_SPK_CHANNELS; i++) {
 		err = zxr_effect_scp(chip, 0x96, 0x21 + i,
 				     fx_f32(spk->level[i], 1));
@@ -364,10 +425,15 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 			return err;
 	}
 	for (i = 0; i < ZXR_SPK_CHANNELS; i++) {
-		err = zxr_effect_scp(chip, 0x96, 0x29 + i,
-				     fx_f32(spk->polarity[i], 1));
-		if (err)
-			return err;
+		/* The payload decode is still inferred; an old/fresh DSP may
+		 * refuse it, so log the refusal instead of failing setup.
+		 */
+		soft = zxr_effect_scp(chip, 0x96, 0x29 + i,
+				      fx_f32(spk->polarity[i], 1));
+		if (soft)
+			dev_warn_ratelimited(chip->dev,
+					     "ZxR: speaker polarity %u not accepted (%d)\n",
+					     i, soft);
 	}
 	for (i = 0; i < ZXR_SPK_CHANNELS; i++) {
 		err = zxr_effect_scp(chip, 0x96, 0x31 + i,
@@ -380,18 +446,19 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 			     fx_f32(lfe && spk->bass_redirect, 1));
 	if (err)
 		return err;
-	if (lfe && spk->bass_redirect) {
+	if (lfe) {
+		/*
+		 * Windows sends the crossover and subwoofer gain even when
+		 * bass redirection is off (factory reset: 0x15=0, 0x16=80,
+		 * 0x1e=0). Both are soft: the DSP may refuse them while it
+		 * is still coming up.
+		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x16,
 				      fx_f32(spk->xover, 1));
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
 					     "ZxR: bass redirect crossover not accepted (%d)\n",
 					     soft);
-		/*
-		 * Windows' "Subwoofer Gain" checkbox (0x96/0x1e, 0 / 1.0).
-		 * The AE-9 sends it soft for the same reason as 0x16: the DSP
-		 * may refuse it during bring-up.
-		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x1e,
 				      fx_f32(spk->sub_boost, 1));
 		if (soft)
@@ -407,7 +474,35 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 	err = zxr_effect_scp(chip, 0x96, 0x1a, full_front);
 	err = err ?: zxr_effect_scp(chip, 0x96, 0x1b, full_rear);
 	err = err ?: zxr_effect_scp(chip, 0x96, 0x1c, full_rear);
+	/* 0x96/0x1d = 1.0 in every Windows 5.1 block (centre/capability). */
+	err = err ?: zxr_effect_scp(chip, 0x96, 0x1d, 0x3f800000);
+	/* CenterEQ position: Windows' factory reset sends 0 here. */
+	err = err ?: zxr_effect_scp(chip, 0x96, 0x20, 0);
 	return err;
+}
+
+/*
+ * The headphone path sends the same eight-channel block as Windows, but
+ * interleaved per channel (level, polarity, delay) and with bass redirection
+ * off. 0x80/0x04 is written by zxr_headphone_config() before this.
+ */
+static int zxr_headphone_tuning(struct creative_chip *chip)
+{
+	unsigned int ch;
+	int err;
+
+	for (ch = 0; ch < ZXR_SPK_WIRE_CHANNELS; ch++) {
+		err = zxr_effect_scp(chip, 0x96, 0x21 + ch, 0);
+		if (err)
+			return err;
+		err = zxr_effect_scp(chip, 0x96, 0x29 + ch, 0);
+		if (err)
+			return err;
+		err = zxr_effect_scp(chip, 0x96, 0x31 + ch, 0);
+		if (err)
+			return err;
+	}
+	return zxr_effect_scp(chip, 0x96, 0x15, 0);
 }
 
 /* A live speaker-tuning change: mute, send the block, unmute. */
@@ -422,9 +517,11 @@ static int zxr_speaker_ctl_apply(struct creative_chip *chip)
 }
 
 /*
- * Scout Mode is the AE-9's software preset: Smart Volume on at 90 in
- * Normal mode, plus its EQ curve. The previous Smart Volume and EQ state
- * is kept for the off transition; nothing reaches the DSP while disabled.
+ * Scout Mode is the ZxR's software preset: Smart Volume on in Normal mode
+ * plus its EQ curve. The Windows trace writes only 0x96/04=1 and 0x96/06=0,
+ * leaving the Smart Volume level at the user's value; do the same. The
+ * previous Smart Volume and EQ state is kept for the off transition;
+ * nothing reaches the DSP while disabled.
  */
 static void zxr_outfx_scout_set(struct zxr_outfx *out, bool on)
 {
@@ -438,7 +535,6 @@ static void zxr_outfx_scout_set(struct zxr_outfx *out, bool on)
 		memcpy(out->saved_eq, &fx->value[ZXR_EQ_FIRST],
 		       sizeof(out->saved_eq));
 		fx->value[0x04] = 1;
-		fx->value[0x05] = 90;
 		fx->value[0x06] = 0;
 		fx->value[ZXR_EQ_SWITCH] = 1;
 		memcpy(&fx->value[ZXR_EQ_FIRST], zxr_eq_scout,
@@ -516,13 +612,14 @@ static int zxr_outfx_apply(struct creative_chip *chip,
 			return err;
 	}
 	/*
-	 * Speaker EQ bypass bit. 0x96/0x1f = 0 is the ZxR's boot state and
-	 * 0x8f/0x01 (the bypass attenuation) stays 0, exactly as Windows'
-	 * own cold boot sends them. Only the bypass bit has a proven value;
-	 * no curve is written because the Windows speaker-type curves are
-	 * not in the extracted data (05-usermode.md 4.2/6.1).
+	 * Speaker EQ bypass bit: a speaker-only request. Windows does not
+	 * write 0x96/0x1f at boot (the DSP default is already bypass), only
+	 * when the user changes the speaker-EQ switch. Skip the redundant
+	 * initial zero and never send it on the headphone path.
 	 */
-	if (!old || old->speaker_eq != next->speaker_eq) {
+	if (speakers &&
+	    ((old && old->speaker_eq != next->speaker_eq) ||
+	     (!old && next->speaker_eq))) {
 		err = zxr_effect_scp(chip, 0x96, 0x1f,
 				     next->speaker_eq ? 0x3f800000 : 0);
 		if (err)
@@ -533,6 +630,11 @@ static int zxr_outfx_apply(struct creative_chip *chip,
 	if (speakers && (!old || memcmp(&old->spk, &next->spk,
 				       sizeof(next->spk)))) {
 		err = zxr_speaker_tuning(chip, next);
+		if (err)
+			return err;
+	}
+	if (!speakers && !old) {
+		err = zxr_headphone_tuning(chip);
 		if (err)
 			return err;
 	}

@@ -52,8 +52,6 @@ bool creative_zxr_winfw_abi(const struct creative_chip *chip)
 #define ZXR_WIN_OVERLAY_CHECK	0x3f3b4	/* informational only on the ZxR */
 
 MODULE_FIRMWARE(ZXR_FIRMWARE);
-MODULE_FIRMWARE(ZXR_WIN_MAIN);
-MODULE_FIRMWARE(ZXR_WIN_OVERLAY);
 
 /*
  * Start the main image: reset, clear the ready marker, transfer the FLS
@@ -181,6 +179,21 @@ static int zxr_win_overlay(struct creative_chip *chip,
 			 "ZxR: Windows firmware: 0x0a DMA channel alloc failed (%d)\n",
 			 err);
 		return err;
+	}
+	if (chan >= DSPDMAC_DMA_CFG_CHANNEL_COUNT) {
+		dev_warn(chip->dev,
+			 "ZxR: Windows firmware: 0x0a DMA channel %#x out of range (%u channels); releasing it\n",
+			 chan, DSPDMAC_DMA_CFG_CHANNEL_COUNT);
+		/* Best effort: the DSP allocated this channel, so give it back
+		 * even though the answer is unusable. If the release fails the
+		 * DSP is already confused; the probe error is the real one.
+		 */
+		free_err = scp_set_u32(chip, MASTERCONTROL, 0x0a, chan);
+		if (free_err)
+			dev_warn(chip->dev,
+				 "ZxR: Windows firmware: 0x0a channel %#x release failed (%d)\n",
+				 chan, free_err);
+		return -EIO;
 	}
 	dev_info(chip->dev, "ZxR: Windows firmware: overlay DMA channel %#x\n",
 		 chan);

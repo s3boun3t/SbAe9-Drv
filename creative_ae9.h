@@ -721,7 +721,9 @@ struct creative_chip {
 	bool			zxr_hp_load_requested; /* under zxr_mutex */
 	struct snd_kcontrol	*zxr_hp_gain_ctl;
 	/* Runtime that was live in Direct when the output changed; its
-	 * >96 kHz re-prepare is refused once so the app reopens at 96 kHz. */
+	 * >96 kHz re-prepare is refused once so the app reopens at 96 kHz.
+	 * Cleared on refusal, close, hw_free and a successful hw_params or
+	 * prepare, so it cannot outlive the configuration it describes. */
 	struct snd_pcm_runtime	*zxr_reneg_runtime; /* under zxr_mutex */
 	/* Read-only, debounced ACM headphone-jack presence (pin sense 0xf09),
 	 * exposed as "Headphone Jack" and debugfs "jack". This never changes
@@ -729,7 +731,8 @@ struct creative_chip {
 	 * panel enables its opt-in HeadphoneMuteSpeaker policy. */
 	bool			zxr_jack_present; /* under zxr_mutex */
 	bool			zxr_jack_valid; /* under zxr_mutex */
-	unsigned long		zxr_jack_sampled; /* jiffies, under zxr_mutex */
+	struct delayed_work	zxr_jack_work; /* polls the ACM jack, notifies */
+	struct snd_kcontrol	*zxr_jack_ctl;
 	u8			zxr_capture_volume[2];
 	u8			zxr_mic_boost;
 	bool			zxr_capture_enabled;
@@ -812,6 +815,7 @@ void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
 unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char *why);
 void creative_ae9_spdif_out_refresh(struct creative_chip *chip);
+int creative_ae9_spdif_add_controls(struct creative_chip *chip);
 void creative_ae9_dead_work(struct work_struct *w);
 void creative_ae9_health_notify(struct creative_chip *chip);
 void creative_ae9_r51_reset(struct creative_chip *chip);

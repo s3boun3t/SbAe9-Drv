@@ -27,9 +27,11 @@
 
 static const struct zxr_infx_state zxr_infx_defaults = {
 	.value = {
-		[ZXR_INFX_NR_LEVEL] = 10,
+		[ZXR_INFX_NR] = 1,
+		[ZXR_INFX_AEC] = 1,
+		[ZXR_INFX_NR_LEVEL] = 50,
 		[ZXR_INFX_SVM_LEVEL] = 74,
-		[ZXR_INFX_FOCUS_WIDTH] = 20,
+		[ZXR_INFX_FOCUS_WIDTH] = 30,
 	},
 };
 
@@ -118,6 +120,24 @@ static int zxr_program_voice(struct creative_chip *chip, const s16 *next,
 			     const s16 *old)
 {
 	int err;
+
+	/*
+	 * Windows' voice/factory block starts with the fixed three-band
+	 * VoiceFX setup: 400/1400/2000 Hz, all three bands enabled, the two
+	 * following slots off (0x95/0b..12, captured in the factory reset).
+	 */
+	if (!old) {
+		err = zxr_effect_scp(chip, ZXR_CV_MODULE, 0x0b, ae9_int_f32(400));
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x0c, ae9_int_f32(1400));
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x0d, ae9_int_f32(2000));
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x0e, 0x3f800000);
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x0f, 0x3f800000);
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x10, 0x3f800000);
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x11, 0);
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE, 0x12, 0);
+		if (err)
+			return err;
+	}
 
 	err = zxr_voice_morph(chip, next, old);
 	if (zxr_voice_param_changed(old, next, ZXR_INFX_NR, ZXR_INFX_NR_LEVEL))

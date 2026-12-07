@@ -118,11 +118,9 @@ struct ae9_board {
 
 extern const struct ae9_board ae9_board_ae9, ae9_board_ae7;
 /*
- * creative_ae7_core.c: the option ae7= (0 leave an AE-7 alone, the
- * default; 1 run it; 2-5, the test kits' values, run it as 1) and the
- * AE-7's level it sets at the bring-up (AE7_MODE_*, creative_ae7.h)
+ * creative_ae7_core.c: the AE-7's level it sets at the bring-up
+ * (AE7_MODE_*, creative_ae7.h)
  */
-extern int ae9_ae7_opt;
 extern int ae9_ae7_mode;
 
 /*
