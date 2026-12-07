@@ -707,8 +707,7 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 			runtime->rate);
 	dma_addr_t bdl_dma;
 	__le32 *bdl;
-	unsigned int entries = 0;
-	int err;
+	int entries, err;
 
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
@@ -774,13 +773,12 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 			goto out;
 	}
 	creative_ae9_stream_reset(chip, base);
-	err = creative_zxr_bdl_fill(bdl, period, runtime->periods,
-				    runtime->dma_addr, bdl_max);
-	if (err < 0) {
-		err = -EINVAL;
+	entries = creative_zxr_bdl_fill(bdl, period, runtime->periods,
+				       runtime->dma_addr, bdl_max);
+	if (entries < 0) {
+		err = entries;
 		goto out;
 	}
-	entries = err;
 	/* Publish the BDL before handing its address to the controller. */
 	wmb();
 	creative_hda_writel(chip, base + AZX_REG_SD_CTL, tag << 20);
