@@ -1046,6 +1046,10 @@ static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 					      chip->dev, buffer, buffer);
 	ae9_pcm_track(chip, pcm);
 
+	err = creative_ae9_spdif_add_controls(chip);
+	if (err)
+		dev_warn(chip->dev, "ZxR: optical controls not added (%d)\n", err);
+
 	err = snd_pcm_new(chip->card, "Sound Blaster ZxR DBpro Optical Passthrough", ZXR_PASSTHROUGH_PCM,
 			  1, 0, &pcm);
 	if (err) {
@@ -1058,10 +1062,6 @@ static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,
 					      chip->dev, 0, buffer);
 	ae9_pcm_track(chip, pcm);
-
-	err = creative_ae9_spdif_add_controls(chip);
-	if (err)
-		dev_warn(chip->dev, "ZxR: optical controls not added (%d)\n", err);
 }
 
 int creative_zxr_pcm_init(struct creative_chip *chip)
@@ -1179,7 +1179,6 @@ static int zxr_optical_setup(struct creative_chip *chip)
 	err = err ?: ae9_spdif_verb(chip, ZXR_OPTICAL_PIN,
 				   AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_OUT_EN);
 	if (!err) {
-		chip->spdif_out = true;
 		WRITE_ONCE(chip->zxr_optical_ready, true);
 		dev_info(chip->dev, "ZxR: DBpro optical path confirmed in D0\n");
 	} else if (!stayed_asleep) {

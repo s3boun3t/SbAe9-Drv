@@ -812,50 +812,68 @@ static int spdif_out_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
-	uv->value.integer.value[0] = chip->spdif_out;
+	uv->value.integer.value[0] = READ_ONCE(chip->spdif_out);
 	return 0;
+}
+
+static int ae9_spdif_switch_put(struct creative_chip *chip, bool on,
+				bool *setting, bool *default_setting)
+{
+	bool previous;
+	int err = 0;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+
+	mutex_lock(&chip->spdif_mutex);
+	previous = *setting;
+	if (on == previous)
+		goto out;
+
+	WRITE_ONCE(*setting, on);
+	/* On ZxR, a preference can be set before the DBpro is awake. */
+	if (!ae9_is_zxr(chip) || READ_ONCE(chip->zxr_optical_ready))
+		err = ae9_spdif_out_apply_locked(chip);
+	if (err) {
+		int recovery;
+
+		WRITE_ONCE(*setting, previous);
+		recovery = ae9_spdif_out_apply_locked(chip);
+		if (recovery)
+			dev_warn_ratelimited(chip->dev,
+					     "optical switch recovery failed (%d)\n",
+					     recovery);
+	} else {
+		WRITE_ONCE(*default_setting, on);
+		err = 1;
+	}
+out:
+	mutex_unlock(&chip->spdif_mutex);
+	return err;
 }
 
 static int spdif_out_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
-	bool on = !!uv->value.integer.value[0];
 
-	if (creative_ae9_dead(chip))
-		return -ENODEV;
-
-	if (on == chip->spdif_out)
-		return 0;
-	chip->spdif_out = on;
-	spdif_out = on;
-	ae9_spdif_out_apply(chip);	/* takes effect on a playing stream */
-	return 1;
+	return ae9_spdif_switch_put(chip, !!uv->value.integer.value[0],
+				   &chip->spdif_out, &spdif_out);
 }
 
 static int spdif_mirror_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
-	uv->value.integer.value[0] = chip->spdif_mirror;
+	uv->value.integer.value[0] = READ_ONCE(chip->spdif_mirror);
 	return 0;
 }
 
 static int spdif_mirror_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
-	bool on = !!uv->value.integer.value[0];
 
-	if (creative_ae9_dead(chip))
-		return -ENODEV;
-
-	if (on == chip->spdif_mirror)
-		return 0;
-	mutex_lock(&chip->spdif_mutex);
-	chip->spdif_mirror = on;
-	optical_mirror = on;
-	ae9_spdif_out_apply_locked(chip);	/* takes effect on a playing stream */
-	mutex_unlock(&chip->spdif_mutex);
-	return 1;
+	return ae9_spdif_switch_put(chip, !!uv->value.integer.value[0],
+				   &chip->spdif_mirror, &optical_mirror);
 }
 
 static const struct snd_kcontrol_new spdif_mirror_control = {
@@ -883,8 +901,8 @@ int creative_ae9_spdif_add_controls(struct creative_chip *chip)
 {
 	int ret;
 
-	chip->spdif_out = spdif_out;
-	chip->spdif_mirror = optical_mirror;
+	chip->spdif_out = READ_ONCE(spdif_out);
+	chip->spdif_mirror = READ_ONCE(optical_mirror);
 	ret = snd_ctl_add(chip->card, snd_ctl_new1(&spdif_out_control, chip));
 	if (ret < 0)
 		return ret;
@@ -3477,8 +3495,10 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	if (x->signal_pin) {
 		u32 sense = 0;
 
-		st->no_signal = ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) == 0 &&
-				!(sense & 0x80000000);
+		err = ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense);
+		if (err && zxr_dbpro_capture(chip, i))
+			return err;
+		st->no_signal = !err && !(sense & 0x80000000);
 		if (st->no_signal) {
 			st->n_nosig++;
 			dev_info_ratelimited(chip->dev,

@@ -345,49 +345,41 @@ static int zxr_set_direct_mute(struct creative_chip *chip)
 				     zxr_enable_rca_pins(chip, true);
 }
 
-static int zxr_set_volume(struct creative_chip *chip, const u8 volume[2])
+static bool zxr_speakers_use_rear(struct creative_chip *chip)
 {
-	int err;
+	return chip->zxr_speaker_cfg >= ZXR_SPK_4_0;
+}
+
+static int zxr_set_route_volume(struct creative_chip *chip, const u8 volume[2],
+				enum zxr_output output)
+{
+	u8 unity[2] = { ZXR_VOLUME_MAX, ZXR_VOLUME_MAX };
+	const u8 *dac_volume = zxr_dsp_volume ? unity : volume;
+	int err = 0;
 
 	zxr_volume_dump(chip, "before", volume);
-	if (zxr_dsp_volume) {
-		u8 unity[2] = { ZXR_VOLUME_MAX, ZXR_VOLUME_MAX };
-
-		/* Windows: DSP 0x32 does the attenuation, DAC amp stays 0 dB. */
+	if (zxr_dsp_volume)
 		err = zxr_dsp_spk_volume(chip, volume);
-		if (!err && zxr_volume_debug)
-			dev_info(chip->dev,
-				 "ZxR volume dsp 0x32: /02=0 /03=%+d dB /04=%+d dB (sent)\n",
-				 (int)volume[0] - ZXR_VOLUME_MAX,
-				 (int)volume[1] - ZXR_VOLUME_MAX);
-		err = err ?: zxr_set_dac_volume(chip, ZXR_DAC, unity);
-		err = err ?: zxr_set_dac_volume(chip, ZXR_ACM_PIN_DAC, unity);
-		if (err)
-			return err;
-		err = zxr_set_dac_volume(chip, ZXR_REAR_DAC, unity);
-		if (err)
-			dev_warn_ratelimited(chip->dev,
-					     "ZxR: rear DAC volume not applied (%d)\n", err);
-		else
-			zxr_volume_dump(chip, "after", volume);
-		return 0;
-	}
-
-	/* Front and Center/Sub were already programmed by the stereo path. */
-	err = zxr_set_dac_volume(chip, ZXR_DAC, volume);
-	err = err ?: zxr_set_dac_volume(chip, ZXR_ACM_PIN_DAC, volume);
+	err = err ?: zxr_set_dac_volume(chip, ZXR_DAC, dac_volume);
+	err = err ?: zxr_set_dac_volume(chip, ZXR_ACM_PIN_DAC, dac_volume);
 	if (err)
 		return err;
-	/* Rear is new with 5.1. A missing/ asleep converter must not break
-	 * the stereo and headphone paths that do not use it.
-	 */
-	err = zxr_set_dac_volume(chip, ZXR_REAR_DAC, volume);
-	if (err)
+
+	err = zxr_set_dac_volume(chip, ZXR_REAR_DAC, dac_volume);
+	if (err) {
 		dev_warn_ratelimited(chip->dev,
 				     "ZxR: rear DAC volume not applied (%d)\n", err);
-	else
+		if (output == ZXR_SPEAKERS && zxr_speakers_use_rear(chip))
+			return err;
+	} else {
 		zxr_volume_dump(chip, "after", volume);
+	}
 	return 0;
+}
+
+static int zxr_set_volume(struct creative_chip *chip, const u8 volume[2])
+{
+	return zxr_set_route_volume(chip, volume, chip->zxr_output);
 }
 
 static const DECLARE_TLV_DB_SCALE(zxr_volume_tlv, -9000, 100, 0);
@@ -1364,15 +1356,9 @@ retry:
 			goto out;
 		}
 	}
-	/* Direct follows the Headphones/Speakers choice made before it. Keep
-	 * the old pin selection until the switch functions have decided
-	 * whether the relay has to move: leaving Direct must compare against
-	 * the pin the Direct stream actually used, not against the new
-	 * output. Entering Direct needs the new pin before the route is
-	 * programmed.
-	 */
+	/* Direct starts on RCA. Direct Output can select the ACM afterwards. */
 	if (output == ZXR_DIRECT && previous != ZXR_DIRECT)
-		chip->zxr_direct_hp = previous == ZXR_HEADPHONES;
+		chip->zxr_direct_hp = false;
 	/* Both processed outputs use the same DAC and DMA stream. */
 	zxr_outfx_xbass_swap(chip, previous, output);
 	err = zxr_apply_output(chip, output, previous_valid);
@@ -1385,6 +1371,7 @@ retry:
 				     previous == ZXR_HEADPHONES ? "Headphones" :
 				     previous == ZXR_SPEAKERS ? "Speakers" : "Direct");
 		chip->zxr_direct_hp = previous_direct_hp;
+		zxr_outfx_xbass_swap(chip, output, previous);
 		recovery = zxr_apply_output(chip, previous, false);
 		if (recovery) {
 			int stop_err, mute_err;
@@ -1435,13 +1422,28 @@ static int zxr_direct_output_get(struct snd_kcontrol *kc,
 	return 0;
 }
 
+static int zxr_switch_direct_pin(struct creative_chip *chip, bool hp)
+{
+	int err, front_err;
+
+	/* Always attempt to mute both paths before moving the relay. */
+	err = zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, 0);
+	front_err = zxr_set_output_pin(chip, ZXR_FRONT_PIN, 0);
+	if (err || front_err)
+		return err ?: front_err;
+
+	err = hp ? zxr_select_acm_hp(chip) : zxr_select_rca(chip);
+	return err ?: (hp ? zxr_enable_acm_hp_pins(chip, true) :
+			    zxr_enable_rca_pins(chip, true));
+}
+
 static int zxr_direct_output_put(struct snd_kcontrol *kc,
 				 struct snd_ctl_elem_value *value)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 	unsigned int item = value->value.enumerated.item[0];
 	bool hp, was_hp;
-	int err;
+	int err, recovery;
 
 	if (item > 1)
 		return -EINVAL;
@@ -1451,51 +1453,33 @@ static int zxr_direct_output_put(struct snd_kcontrol *kc,
 	err = zxr_mixer_ready(chip);
 	if (err)
 		goto out;
-	if (chip->zxr_output != ZXR_DIRECT) {
-		/* No Direct stream to switch. Store the choice for the getter
-		 * (entering Direct re-derives it from the previous output), but
-		 * a control write must not fail just because Direct is off.
-		 */
-		chip->zxr_direct_hp = hp;
-		err = 0;
+	/* Output Select owns the route until it enters Direct. */
+	if (chip->zxr_output != ZXR_DIRECT)
 		goto out;
-	}
-	if (!chip->zxr_output_valid) {
-		err = -EBUSY;
-		goto out;
-	}
-	if (hp == chip->zxr_direct_hp)
-		goto out;
-
 	was_hp = chip->zxr_direct_hp;
-	/* Mute both analog pins; the Direct DMA stream keeps running. */
-	err = zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, 0);
-	err = err ?: zxr_set_output_pin(chip, ZXR_FRONT_PIN, 0);
-	if (err) {
-		chip->zxr_direct_hp = was_hp;
+	if (chip->zxr_output_valid && hp == was_hp)
 		goto out;
-	}
-	chip->zxr_direct_hp = hp;
-	err = hp ? zxr_select_acm_hp(chip) : zxr_select_rca(chip);
-	err = err ?: (hp ? zxr_enable_acm_hp_pins(chip, true) :
-			   zxr_enable_rca_pins(chip, true));
-	if (err) {
-		int recovery = zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, 0);
 
-		recovery = recovery ?: zxr_set_output_pin(chip, ZXR_FRONT_PIN, 0);
-		chip->zxr_direct_hp = was_hp;
-		recovery = recovery ?: (was_hp ? zxr_select_acm_hp(chip) :
-						  zxr_select_rca(chip));
-		recovery = recovery ?: (was_hp ?
-					zxr_enable_acm_hp_pins(chip, true) :
-					zxr_enable_rca_pins(chip, true));
-		if (recovery)
-			dev_warn_ratelimited(chip->dev,
-					     "ZxR: Direct output recovery failed (%d)\n",
-					     recovery);
+	zxr_output_valid(chip, false);
+	err = zxr_switch_direct_pin(chip, hp);
+	if (!err) {
+		chip->zxr_direct_hp = hp;
+		zxr_output_valid(chip, true);
+		err = 1;
 		goto out;
 	}
-	err = 1;
+
+	recovery = zxr_switch_direct_pin(chip, was_hp);
+	if (!recovery) {
+		zxr_output_valid(chip, true);
+	} else {
+		int stop_err = creative_zxr_stop_playback(chip, false);
+		int mute_err = zxr_mute_pins(chip);
+
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: Direct recovery failed (%d), DMA stop %d, output mute %d\n",
+				     recovery, stop_err, mute_err);
+	}
 out:
 	mutex_unlock(&chip->zxr_mutex);
 	return err;

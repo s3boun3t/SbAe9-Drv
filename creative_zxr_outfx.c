@@ -692,11 +692,31 @@ static int zxr_spk_cfg_apply(struct creative_chip *chip)
 	int err;
 
 	err = zxr_speaker_mute(chip, true);
+	if (!err && zxr_speakers_use_rear(chip))
+		err = zxr_set_route_volume(chip, chip->zxr_volume, ZXR_SPEAKERS);
 	err = err ?: zxr_enable_speaker_pins(chip);
 	err = err ?: zxr_speaker_config(chip,
 			chip->zxr_outfx->settings.value[ZXR_SBX_MASTER]);
 	err = err ?: zxr_speaker_tuning(chip, &chip->zxr_outfx->settings);
 	return err ?: zxr_speaker_mute(chip, false);
+}
+
+static void zxr_spk_cfg_restore(struct creative_chip *chip, u8 previous)
+{
+	int recovery, stop_err, mute_err;
+
+	chip->zxr_speaker_cfg = previous;
+	recovery = zxr_spk_cfg_apply(chip);
+	if (!recovery)
+		return;
+
+	chip->zxr_outfx->settings.dirty = true;
+	zxr_output_valid(chip, false);
+	stop_err = creative_zxr_stop_playback(chip, false);
+	mute_err = zxr_mute_pins(chip);
+	dev_warn_ratelimited(chip->dev,
+			     "ZxR: speaker config recovery failed (%d), DMA stop %d, output mute %d\n",
+			     recovery, stop_err, mute_err);
 }
 
 /*
@@ -728,7 +748,7 @@ void creative_zxr_spk_follow(struct creative_chip *chip, unsigned int channels)
 	if (chip->zxr_output == ZXR_SPEAKERS) {
 		err = zxr_spk_cfg_apply(chip);
 		if (err) {
-			chip->zxr_speaker_cfg = old;
+			zxr_spk_cfg_restore(chip, old);
 			dev_warn_ratelimited(chip->dev,
 					     "ZxR: Speaker Config follow failed (%d)\n",
 					     err);
@@ -925,27 +945,7 @@ static int zxr_outfx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *val
 			err = 1;
 			goto notify;
 		}
-		chip->zxr_speaker_cfg = old_cfg;
-		{
-			int recovery = zxr_speaker_mute(chip, true);
-
-			recovery = recovery ?: zxr_enable_speaker_pins(chip);
-			recovery = recovery ?: zxr_speaker_config(chip,
-					old.value[ZXR_SBX_MASTER]);
-			recovery = recovery ?: zxr_speaker_tuning(chip, &old);
-			recovery = recovery ?: zxr_speaker_mute(chip, false);
-			if (recovery) {
-				int stop_err, pin_err;
-
-				fx->dirty = true;
-				zxr_output_valid(chip, false);
-				stop_err = creative_zxr_stop_playback(chip, false);
-				pin_err = zxr_set_output_pin(chip, ZXR_FRONT_PIN, 0);
-				dev_warn_ratelimited(chip->dev,
-						     "ZxR: speaker config recovery failed (%d), DMA stop %d, pin mute %d; reselect output\n",
-						     recovery, stop_err, pin_err);
-			}
-		}
+		zxr_spk_cfg_restore(chip, old_cfg);
 		goto out;
 	}
 	if (id == ZXR_SCOUT) {

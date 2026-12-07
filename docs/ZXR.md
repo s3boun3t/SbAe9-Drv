@@ -25,8 +25,7 @@ The headphone relay starts in low gain. The hardware Master Playback Volume
 starts at -36 dB on a fresh probe and can reach 0 dB. Start with the ACM
 knob low when testing because the desktop can restore a saved volume. The
 microphone uses analog bias. On a fresh probe, both channels start with
-+10 dB pin boost, following the ZxR Windows trace. The ADC and DSP
-capture level start at +9 dB, matching the saved native Linux mixer level.
++30 dB pin boost and +3 dB ADC and DSP capture level.
 DBPro identity is reported when it responds.
 
 Choose Headphones or Speakers in the desktop sound settings when the
@@ -44,8 +43,9 @@ confirms the mute, select the desired output again with the ALSA
 `ACM 600 Ohm Gain` switches the headphone relay to high gain for
 high-impedance headphones. Set both Master channels to -36 dB or lower
 before enabling the switch. The driver briefly disables the headphone
-pin during a change and starts again in low gain after resume or an
-output change. The gain switch is available with the headphone output.
+pin during a change. The driver restores the requested gain after resume
+or when returning to the headphones. The gain switch is available with
+the headphone output.
 If a gain change fails, select Off again to retry the pin. After an
 output change fails, reselect Headphones to recover the route before
 retrying the gain switch. ALSA can replay a saved mixer switch setting
@@ -84,6 +84,7 @@ the audible response of each effect at each host rate remain unverified.
 In pavucontrol, stop playback and select **RCA Direct Stereo** in the
 **Configuration** tab. Start at a low speaker volume for the first
 test. PipeWire applies volume and mute in software for this profile.
+The profile selects the RCA destination with the `Direct Output` control.
 The normal stereo duplex profile uses hardware Master volume and
 offers the Headphones and Speakers ports.
 
@@ -98,7 +99,8 @@ loopback when PCM 2 is available. The loopback signal during Direct
 playback needs hardware validation.
 
 For raw ALSA use, select `Direct Stereo` with `Output Select` and use
-`hw:CARD=ZxR,DEV=1`. The raw Direct PCM is at line level. Reduce the
+`hw:CARD=ZxR,DEV=1`. Direct starts on RCA. Select `Headphones` with
+`Direct Output` to use the ACM. The raw Direct PCM is at line level. Reduce the
 analog speaker volume or use a software volume control before playing.
 Only one playback PCM can open at a time because they share the DMA
 descriptor. Use Speakers or Headphones with PCM 0. Select the matching
@@ -122,7 +124,8 @@ debugfs and returns `ENODATA` when no analog stream is prepared.
 
 The DBpro output is exposed as `hw:ZxR,4` when the daughterboard and its
 playback descriptor are detected. The driver wakes and configures the
-optical path when a stream is prepared. Select
+optical path when a stream is prepared. Setup preserves the requested
+`Optical Out Playback Switch` state, including after resume. Select
 **Analog Stereo Duplex + Optical Out** in the desktop sound settings
 to expose the **Optical Out** sink alongside the analog output.
 The profile with microphone only is also available if PCM 2 is absent.
@@ -263,6 +266,9 @@ available. The address opts in only the selected PCI slot. Both the early
 addon and the module accept PCI device `1102:0012` with subsystem
 `1102:0010` or `1102:0033`. Both variants require the main HDA codec
 subsystem ID `0x11020033` before programming ZxR-specific registers.
+The shared PCI subsystem `0010` requires `zxr=<PCI address>` and the
+early binding rule. The dedicated PCI subsystem `0033` also has a
+module alias. If `zxr=` is supplied, it limits either variant to that slot.
 An AE-9 and an enabled AE-7 can bind independently. The early addon
 snapshots the installed Creative module options and available AE firmware.
 Rebuild it after changing them. The early probe clears its
