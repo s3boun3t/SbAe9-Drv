@@ -3184,11 +3184,20 @@ static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
 	return err;
 }
 
+static bool zxr_dbpro_capture(const struct creative_chip *chip, unsigned int i)
+{
+	return ae9_is_zxr(chip) &&
+	       (i == ZXR_XCAP_OPTICAL_IN || i == ZXR_XCAP_LINE_IN);
+}
+
 static int creative_ae9_xcap_close(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
 
-	chip->xcap[ae9_xcap_idx(substream)].substream = NULL;
+	WRITE_ONCE(chip->xcap[i].substream, NULL);
+	if (zxr_dbpro_capture(chip, i) && chip->zxr_irq_registered)
+		synchronize_irq(chip->pci->irq);
 	return 0;
 }
 
@@ -3236,31 +3245,125 @@ static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+/* Implemented in creative_zxr_pcm.c, included below. */
+static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base);
+static int zxr_card_ready(struct creative_chip *chip);
+static void zxr_retain_audio(struct snd_pcm_substream *substream,
+			     struct zxr_retained_dma *held);
+static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
+				struct zxr_retained_dma *held);
+
+void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	chip->xcap[ZXR_XCAP_OPTICAL_IN].dbpro_prepared = false;
+	chip->xcap[ZXR_XCAP_LINE_IN].dbpro_prepared = false;
+	if (lost)
+		WRITE_ONCE(chip->zxr_dbpro_unresponsive, true);
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+}
+
+static int zxr_dbpro_set_prepared(struct creative_chip *chip, unsigned int i,
+				  bool prepared)
+{
+	unsigned long flags;
+	int err = 0;
+
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	if (prepared && READ_ONCE(chip->zxr_dbpro_unresponsive))
+		err = -ENODEV;
+	chip->xcap[i].dbpro_prepared = prepared && !err;
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	return err;
+}
+
+static struct zxr_retained_dma *zxr_dbpro_retained(struct creative_chip *chip,
+						   unsigned int i)
+{
+	return &chip->zxr_retained[i == ZXR_XCAP_OPTICAL_IN ?
+				  ZXR_PCM_DBPRO_OPTICAL : ZXR_PCM_DBPRO_RCA];
+}
+
+static int zxr_dbpro_free_dma(struct creative_chip *chip,
+			      struct snd_pcm_substream *substream, unsigned int i)
+{
+	struct ae9_xcap_state *st = &chip->xcap[i];
+	struct zxr_retained_dma *held = zxr_dbpro_retained(chip, i);
+	int err;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!st->bdl_raw)
+		return 0;
+	err = zxr_pcm_fence(chip, ae9_xcap_desc(chip, i)->base);
+	if (err == -ETIMEDOUT) {
+		zxr_retain_xcap_bdl(st, held);
+		zxr_retain_audio(substream, held);
+		dev_err(chip->dev, "ZxR: retaining PCM %u DMA buffers until controller reset\n",
+			substream->pcm->device);
+	} else {
+		dma_free_coherent(chip->dev, st->bdl_size, st->bdl_raw, st->bdl_dma);
+		st->bdl_raw = NULL;
+		st->bdl = NULL;
+	}
+	return err;
+}
+
+static int ae9_xcap_hw_params(struct snd_pcm_substream *substream,
+			      struct snd_pcm_hw_params *params)
+{
+	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
+	int err;
+
+	if (!zxr_dbpro_capture(chip, i))
+		return creative_ae9_xcap_hw_params(substream, params);
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	err = zxr_card_ready(chip);
+	if (!err && zxr_dbpro_retained(chip, i)->bdl)
+		err = -EBUSY;
+	err = err ?: zxr_dbpro_free_dma(chip, substream, i);
+	err = err ?: creative_ae9_xcap_hw_params(substream, params);
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
+}
+
 static int creative_ae9_xcap_hw_free(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int i = ae9_xcap_idx(substream);
 	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
-	/* A DBpro that was never identified has no codec to answer these. */
-	bool dbpro = !ae9_is_zxr(chip) ||
-		     (READ_ONCE(chip->codec_mask) & BIT(ZXR_DBPRO_CAD));
+	int err, free_err;
 
 	if (x->signal_pin) {
-		chip->xcap[i].sil_running = false;
+		WRITE_ONCE(chip->xcap[i].sil_running, false);
 		hrtimer_cancel(&chip->xcap[i].sil_timer);
 		cancel_delayed_work_sync(&chip->xcap[i].sense_work);
 	}
-	/* Skip the verbs on an absent codec instead of timing out and
-	 * resetting the command ring. */
-	if (dbpro)
-		ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);	/* off the stream */
-	if (dbpro && ae9_is_zxr(chip) && i == ZXR_XCAP_LINE_IN)
-		creative_zxr_line_in_restore(chip);
-	if (dbpro && ae9_is_zxr(chip) && x->in_pin && !creative_ae9_dead(chip))
-		ae9_xcap_verb(chip, x, x->in_pin,
-			      AC_VERB_SET_PIN_WIDGET_CONTROL, 0, NULL);
-	creative_ae9_xcap_bdl_free(chip, i);
-	return snd_pcm_lib_free_pages(substream);
+	if (!zxr_dbpro_capture(chip, i)) {
+		ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);
+		creative_ae9_xcap_bdl_free(chip, i);
+		return snd_pcm_lib_free_pages(substream);
+	}
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	err = zxr_dbpro_free_dma(chip, substream, i);
+	if (!err && !zxr_card_ready(chip) && chip->corb_buf &&
+	    !READ_ONCE(chip->zxr_dbpro_unresponsive) &&
+	    (READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD))) {
+		err = ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);
+		err = err ?: ae9_xcap_verb(chip, x, x->in_pin,
+					   AC_VERB_SET_PIN_WIDGET_CONTROL, 0, NULL);
+	}
+	if (i == ZXR_XCAP_LINE_IN)
+		chip->zxr_line_in_prepared = false;
+	free_err = snd_pcm_lib_free_pages(substream);
+	mutex_unlock(&chip->zxr_mutex);
+	return err ?: free_err;
 }
 
 /*
@@ -3358,7 +3461,7 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 		if (err)
 			return err;
 		if (i == ZXR_XCAP_LINE_IN) {
-			err = creative_zxr_line_in_prepare(chip);
+			err = creative_zxr_line_in_prepare_locked(chip);
 			if (err)
 				return err;
 		}
@@ -3423,11 +3526,41 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPU, upper_32_bits(bdl_dma));
 	ae9_dma_trace_prep(chip, x->name, base, substream, bdl_dma);
 
-	/* the converter onto the stream: same format, tag, channel 0 */
-	ae9_xcap_verb(chip, x, x->nid, 0x2, format, NULL);
-	ae9_xcap_verb(chip, x, x->nid, 0x706, x->tag << 4, NULL);
+	/* The converter needs the same format, stream tag and channel 0. */
+	err = ae9_xcap_verb(chip, x, x->nid, 0x2, format, NULL);
+	if (zxr_dbpro_capture(chip, i) && err)
+		return err;
+	err = ae9_xcap_verb(chip, x, x->nid, 0x706, x->tag << 4, NULL);
+	if (zxr_dbpro_capture(chip, i) && err)
+		return err;
 	ae9_dbg(chip, "%s prepare: SD_FMT=0x%04x\n", x->name, format);
 	return 0;
+}
+
+static int ae9_xcap_prepare(struct snd_pcm_substream *substream)
+{
+	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
+	int err;
+
+	if (!zxr_dbpro_capture(chip, i))
+		return creative_ae9_xcap_prepare(substream);
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	if (i == ZXR_XCAP_LINE_IN)
+		chip->zxr_line_in_prepared = false;
+	err = zxr_card_ready(chip);
+	if (!err && !chip->xcap[i].bdl)
+		err = -EPIPE;
+	if (!err)
+		err = zxr_pcm_fence(chip, ae9_xcap_desc(chip, i)->base);
+	err = err ?: creative_ae9_xcap_prepare(substream);
+	err = err ?: zxr_dbpro_set_prepared(chip, i, true);
+	if (i == ZXR_XCAP_LINE_IN)
+		chip->zxr_line_in_prepared = !err;
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
 }
 
 static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cmd)
@@ -3438,6 +3571,9 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	unsigned int base = x->base;
 	bool sil = x->signal_pin && st->no_signal;
+	bool dbpro = zxr_dbpro_capture(chip, i);
+	unsigned long flags;
+	int err;
 
 	if (cmd == SNDRV_PCM_TRIGGER_START && creative_ae9_dead(chip))
 		return -ENODEV;
@@ -3446,6 +3582,18 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (dbpro) {
+			spin_lock_irqsave(&chip->zxr_start_lock, flags);
+			err = zxr_card_ready(chip);
+			if (!err && READ_ONCE(chip->zxr_dbpro_unresponsive))
+				err = -ENODEV;
+			if (!err && !st->dbpro_prepared)
+				err = -EPIPE;
+			if (err) {
+				spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+				return err;
+			}
+		}
 		if (sil) {
 			st->sil_t0 = ktime_get();
 			st->sil_running = true;
@@ -3453,6 +3601,8 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 		} else {
 			creative_ae9_stream_start(chip, base);
 		}
+		if (dbpro)
+			spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
 		if (x->signal_pin) {
 			st->last_lpib = ~0U;
 			st->last_irqs = READ_ONCE(st->irqs) - 1;
@@ -3513,9 +3663,18 @@ static void ae9_sense_work(struct work_struct *w)
 		return;
 	if (!ss || !ss->runtime || ss->runtime->state != SNDRV_PCM_STATE_RUNNING)
 		return;		/* stopped: the next start queues this again */
+	if (ae9_is_zxr(chip) && READ_ONCE(chip->zxr_dbpro_unresponsive)) {
+		snd_pcm_stop_xrun(ss);
+		return;
+	}
 	if (chip->card_gone || chip->card_hung ||
-	    ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) < 0)
+	    ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) < 0) {
+		if (ae9_is_zxr(chip)) {
+			snd_pcm_stop_xrun(ss);
+			return;
+		}
 		goto again;
+	}
 	sig = sense & 0x80000000;
 	if (st->no_signal && sig) {
 		dev_info(chip->dev, "optical in: signal came in; restarting the recording on it\n");
@@ -3597,9 +3756,9 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 static const struct snd_pcm_ops creative_ae9_xcap_ops = {
 	.open		= creative_ae9_xcap_open,
 	.close		= creative_ae9_xcap_close,
-	.hw_params	= creative_ae9_xcap_hw_params,
+	.hw_params	= ae9_xcap_hw_params,
 	.hw_free	= creative_ae9_xcap_hw_free,
-	.prepare	= creative_ae9_xcap_prepare,
+	.prepare	= ae9_xcap_prepare,
 	.trigger	= creative_ae9_xcap_trigger,
 	.pointer	= creative_ae9_xcap_pointer,
 };

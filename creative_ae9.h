@@ -76,6 +76,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
  * RCA line-in on input descriptor 3 (BAR0+0xe0). The latter needs a fourth
  * input descriptor: on a controller with only three it would overlap the
  * first playback descriptor, so that PCM is not registered there. */
+#define ZXR_MAIN_CAD		1
 #define ZXR_DBPRO_CAD		2
 #define ZXR_XCAP_OPTICAL_IN	3
 #define ZXR_XCAP_LINE_IN	4
@@ -112,6 +113,8 @@ enum zxr_pcm_path {
 	ZXR_PCM_MIC,
 	ZXR_PCM_WUH,
 	ZXR_PCM_OPTICAL,
+	ZXR_PCM_DBPRO_OPTICAL,
+	ZXR_PCM_DBPRO_RCA,
 	ZXR_PCM_COUNT,
 };
 
@@ -309,7 +312,7 @@ struct creative_chip {
 
 	/* PCM playback stream */
 	struct snd_pcm		*pcm;
-	struct snd_pcm		*pcms[6];	/* every PCM device (dead_work) */
+	struct snd_pcm		*pcms[7];	/* every PCM device (dead_work) */
 	unsigned int		npcms;
 	struct work_struct	dead_work;	/* PCMs to DISCONNECTED at a hang */
 	struct snd_pcm_substream *substream;
@@ -362,6 +365,7 @@ struct creative_chip {
 		 * ("silence clock"), and sense_work watches the signal */
 		struct creative_chip *chip;
 		bool		no_signal;	/* prepared without a signal */
+		bool		dbpro_prepared;
 		bool		sil_running;
 		struct hrtimer	sil_timer;
 		ktime_t		sil_t0;
@@ -760,6 +764,7 @@ struct creative_chip {
 	 * asleep after a reload/resume is woken before capture; a codec that
 	 * connects later is adopted from STATESTS. Counters are for debugfs
 	 * state only. */
+	bool			zxr_dbpro_unresponsive;
 	unsigned int		zxr_dbpro_wakes;
 	unsigned int		zxr_dbpro_gone;
 	unsigned int		zxr_dbpro_hotplug;
@@ -781,6 +786,7 @@ void creative_zxr_release_dma(struct creative_chip *chip);
 int creative_zxr_wake_dbpro_node(struct creative_chip *chip, u8 nid,
 				ktime_t deadline, bool *stayed_asleep);
 int creative_zxr_dbpro_ready(struct creative_chip *chip);
+void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost);
 void creative_zxr_optical_shutdown(struct creative_chip *chip);
 int creative_zxr_stop_playback(struct creative_chip *chip, bool reprepare);
 int creative_zxr_bind_playback(struct creative_chip *chip, u16 format,
@@ -790,8 +796,7 @@ int creative_zxr_recover_capture(struct creative_chip *chip);
 int creative_zxr_prepare_capture(struct creative_chip *chip, u8 binding);
 int creative_zxr_prepare_wuh(struct creative_chip *chip);
 void creative_zxr_monitor_sync(struct creative_chip *chip);
-int creative_zxr_line_in_prepare(struct creative_chip *chip);
-void creative_zxr_line_in_restore(struct creative_chip *chip);
+int creative_zxr_line_in_prepare_locked(struct creative_chip *chip);
 int creative_zxr_bdl_fill(__le32 *bdl, unsigned int period,
 			  unsigned int periods, dma_addr_t addr,
 			  unsigned int max_entries);

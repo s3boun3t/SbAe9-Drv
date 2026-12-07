@@ -897,7 +897,8 @@ static int ae9_r51_send(struct creative_chip *chip, u32 verb, unsigned int id, u
 	return ret;
 }
 
-static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *resp)
+static int ae9_corb_send_one(struct creative_chip *chip, u32 verb, u32 *resp,
+			     bool *probe_primary)
 {
 	u16 wp_start;
 	u16 wp;
@@ -1049,7 +1050,6 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 		chip->dma_dumped = true;
 		creative_ae9_dma_dump(chip, "first command timeout");
 	}
-	ae9_corb_hung_check(chip, verb);
 
 	/*
 	 * Recover the command ring after a timeout, the HD-Audio spec way.
@@ -1069,6 +1069,19 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 		/* the timed-out verb's answer, if it lands now, is an old one */
 		chip->rirb_send_wp = -1;
 
+		/*
+		 * A missing daughterboard response is not a card-wide fault
+		 * if the main codec still answers. Preserve the global path
+		 * for an unreadable ring and for all other commands.
+		 */
+		if (probe_primary && chip->dsp_done && !chip->unloading &&
+		    ae9_is_zxr(chip) && (verb >> 28) == ZXR_DBPRO_CAD &&
+		    cur_rirb_wp != U16_MAX) {
+			creative_zxr_dbpro_invalidate(chip, true);
+			*probe_primary = true;
+		} else {
+			ae9_corb_hung_check(chip, verb);
+		}
 		/* all-ones: don't skip ahead to 0xff; stay at wp */
 		if (rirb_wp_bad(chip, cur_rirb_wp, "RIRB reset"))
 			cur_rirb_wp = wp;
@@ -1126,4 +1139,22 @@ got_response:
 
 	mutex_unlock(&chip->corb_mutex);
 	return 0;
+}
+
+static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *resp)
+{
+	bool probe_primary = false;
+	int err;
+
+	err = ae9_corb_send_one(chip, verb, resp, &probe_primary);
+	if (probe_primary) {
+		u32 probe = creative_ae9_verb(ZXR_MAIN_CAD, 0,
+					    AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID);
+
+		/* A single ordinary command after ring recovery, outside the
+		 * mutex. Its timeout counts toward the normal hang threshold.
+		 */
+		ae9_corb_send_one(chip, probe, NULL, NULL);
+	}
+	return err;
 }

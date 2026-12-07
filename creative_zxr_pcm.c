@@ -420,6 +420,39 @@ static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base)
 	return creative_zxr_hold_reset(chip) ?: -EIO;
 }
 
+/* Transfer the runtime buffer out of ALSA until reset fences DMA. */
+static void zxr_retain_audio(struct snd_pcm_substream *substream,
+			     struct zxr_retained_dma *held)
+{
+	struct snd_dma_buffer *audio = substream->runtime->dma_buffer_p;
+
+	if (audio) {
+		held->audio = *audio;
+		snd_pcm_set_runtime_buffer(substream, NULL);
+		/* Hand ownership, including the allocation charge, out of ALSA. */
+		mutex_lock(&substream->pcm->card->memory_mutex);
+		substream->pcm->card->total_pcm_alloc_bytes -= audio->bytes;
+		mutex_unlock(&substream->pcm->card->memory_mutex);
+		if (audio == &substream->dma_buffer) {
+			audio->area = NULL;
+			audio->bytes = 0;
+		} else {
+			kfree(audio);
+		}
+	}
+}
+
+/* The DBpro slots and What U Hear store their rings in xcap. */
+static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
+				struct zxr_retained_dma *held)
+{
+	held->bdl = st->bdl_raw;
+	held->addr = st->bdl_dma;
+	held->size = st->bdl_size;
+	st->bdl_raw = NULL;
+	st->bdl = NULL;
+}
+
 /* Keep both allocations across close and snd_card_free until reset or
  * PCI disconnect confirms DMA cannot resume on this descriptor.
  */
@@ -427,8 +460,6 @@ static void zxr_retain_dma(struct creative_chip *chip, struct snd_pcm_substream 
 			   enum zxr_pcm_path path)
 {
 	struct zxr_retained_dma *held = &chip->zxr_retained[path];
-	struct snd_dma_buffer *audio = s->runtime->dma_buffer_p;
-	struct ae9_xcap_state *wuh = &chip->xcap[AE9_XCAP_WUH];
 
 	if (path == ZXR_PCM_OPTICAL) {
 		held->bdl = chip->opt_bdl_raw;
@@ -449,26 +480,9 @@ static void zxr_retain_dma(struct creative_chip *chip, struct snd_pcm_substream 
 		chip->cap_bdl_raw = NULL;
 		chip->cap_bdl = NULL;
 	} else {
-		held->bdl = wuh->bdl_raw;
-		held->addr = wuh->bdl_dma;
-		held->size = wuh->bdl_size;
-		wuh->bdl_raw = NULL;
-		wuh->bdl = NULL;
+		zxr_retain_xcap_bdl(&chip->xcap[AE9_XCAP_WUH], held);
 	}
-	if (audio) {
-		held->audio = *audio;
-		snd_pcm_set_runtime_buffer(s, NULL);
-		/* Hand ownership, including the allocation charge, out of ALSA. */
-		mutex_lock(&s->pcm->card->memory_mutex);
-		s->pcm->card->total_pcm_alloc_bytes -= audio->bytes;
-		mutex_unlock(&s->pcm->card->memory_mutex);
-		if (audio == &s->dma_buffer) {
-			audio->area = NULL;
-			audio->bytes = 0;
-		} else {
-			kfree(audio);
-		}
-	}
+	zxr_retain_audio(s, held);
 	dev_err(chip->dev, "ZxR: retaining PCM %u DMA buffers until controller reset\n",
 		s->pcm->device);
 }

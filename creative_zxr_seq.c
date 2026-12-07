@@ -1234,38 +1234,28 @@ static int zxr_line_in_apply_locked(struct creative_chip *chip)
 	return zxr_line_in_write(chip, chip->zxr_line_in_enabled);
 }
 
-int creative_zxr_line_in_prepare(struct creative_chip *chip)
+int creative_zxr_line_in_prepare_locked(struct creative_chip *chip)
 {
-	int err;
-
-	mutex_lock(&chip->zxr_mutex);
-	err = zxr_line_in_apply_locked(chip);
-	chip->zxr_line_in_prepared = !err;
-	mutex_unlock(&chip->zxr_mutex);
-	return err;
+	return zxr_line_in_apply_locked(chip);
 }
+
 
 static void zxr_line_in_restore_locked(struct creative_chip *chip)
 {
-	int err = 0;
+	int err;
 
 	lockdep_assert_held(&chip->zxr_mutex);
-	if (chip->zxr_line_in_prepared &&
-	    (chip->codec_ok_mask & BIT(ZXR_DBPRO_CAD)) &&
-	    !creative_ae9_dead(chip))
-		err = zxr_line_in_write(chip, false);
+	if (!chip->zxr_line_in_prepared)
+		return;
+	chip->zxr_line_in_prepared = false;
+	if (creative_ae9_dead(chip) || !chip->corb_buf ||
+	    READ_ONCE(chip->zxr_dbpro_unresponsive) ||
+	    !(READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD)))
+		return;
+	err = zxr_line_in_write(chip, false);
 	if (err)
 		dev_warn_ratelimited(chip->dev,
-				     "ZxR: line-in mute restore failed (%d)\n",
-				     err);
-	chip->zxr_line_in_prepared = false;
-}
-
-void creative_zxr_line_in_restore(struct creative_chip *chip)
-{
-	mutex_lock(&chip->zxr_mutex);
-	zxr_line_in_restore_locked(chip);
-	mutex_unlock(&chip->zxr_mutex);
+				     "ZxR: line-in mute restore failed (%d)\n", err);
 }
 
 static int zxr_set_mic1_direct(struct creative_chip *chip)

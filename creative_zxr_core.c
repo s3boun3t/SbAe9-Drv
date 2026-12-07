@@ -10,7 +10,6 @@
 
 MODULE_INFO(zxr_revision, "22");
 
-#define ZXR_MAIN_CAD		1
 #define ZXR_CODEC_ID		0x11020011
 #define ZXR_CODEC_SUBSYS	0x11020033
 #define ZXR_DBPRO_SUBSYS	0x1102003f
@@ -210,7 +209,8 @@ int creative_zxr_dbpro_ready(struct creative_chip *chip)
 		return -ENODEV;
 	}
 
-	if (!(READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD))) {
+	if (READ_ONCE(chip->zxr_dbpro_unresponsive) ||
+	    !(READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD))) {
 		/* A just-woken codec can need another try to answer its ID. */
 		for (tries = 0; tries < 5; tries++) {
 			err = zxr_codec_id(chip, ZXR_DBPRO_CAD, &ssid);
@@ -233,6 +233,7 @@ int creative_zxr_dbpro_ready(struct creative_chip *chip)
 		dev_info(chip->dev,
 			 "ZxR: DBpro confirmed (SSID %#010x)\n", ssid);
 	}
+	WRITE_ONCE(chip->zxr_dbpro_unresponsive, false);
 	WRITE_ONCE(chip->zxr_dbpro_wakes, chip->zxr_dbpro_wakes + 1);
 	return 0;
 }
@@ -2116,6 +2117,7 @@ int creative_zxr_hold_reset(struct creative_chip *chip)
 	u32 ctl;
 	int err;
 
+	creative_zxr_dbpro_invalidate(chip, false);
 	creative_hda_writel(chip, AZX_REG_GCTL, 0);
 	err = readl_poll_timeout(chip->hda_regs + AZX_REG_GCTL, ctl,
 				 !(ctl & AZX_GCTL_RESET), 1000, 20000);
