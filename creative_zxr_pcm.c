@@ -4,6 +4,7 @@
 #include <linux/bitfield.h>
 #include <linux/interrupt.h>
 #include <linux/sizes.h>
+#include <sound/pcm_params.h>
 
 #define ZXR_CAPTURE_NID		0x07
 #define ZXR_DIRECT_PCM		1
@@ -11,8 +12,54 @@
 #define ZXR_PASSTHROUGH_PCM	5
 #define ZXR_OPTICAL_PIN		0x0c
 
-/* CTHDA descriptors must not span a 4 KiB boundary. */
-#define ZXR_PERIOD_BYTES	SZ_4K
+/* A CTHDA BDL entry must not cross a 4 KiB boundary (snd_hda_intel's
+ * AZX_DCAPS_4K_BDLE_BOUNDARY), so every entry is at most one page. A period
+ * is split into one entry per page segment; only the entry that ends a
+ * period carries the completion interrupt, so ALSA still sees one period
+ * per period. This makes any frame-aligned period work, not only 4 KiB
+ * multiples: the 6-channel 12/24-byte frames no longer force 12 KiB.
+ *
+ * The range is bounded by the BDL page-split budget: a period is at most
+ * one page (4 KiB), the ring is up to 32 periods (128 KiB), and the BDL
+ * allows 64 entries (two per period when a boundary falls mid-page). The
+ * 256-byte floor is 64 frames of S16 stereo (512 bytes for S32, 768/1536
+ * bytes for 6 channels), which covers the 64/128/256-frame ASIO-sized
+ * buffers. Periods step by 128 bytes because a BDL entry address must be
+ * 128-byte aligned; with the frame size this also keeps every split entry
+ * aligned for the DSP slots.
+ */
+#define ZXR_BDL_ENTRY_BYTES	SZ_4K
+#define ZXR_PERIOD_BYTES_MIN	256
+#define ZXR_PERIOD_BYTES_STEP	128
+/* One page per period keeps the BDL page-split bounded; large rings come
+ * from up to 32 periods, so low latency and 128 KiB buffers both work. */
+#define ZXR_PERIOD_BYTES_MAX	SZ_4K
+#define ZXR_PERIODS_MAX		32
+#define ZXR_BUFFER_BYTES_MAX	(ZXR_PERIODS_MAX * SZ_4K)
+/* Capture periods stay <= one page: a larger arbitrary period can split
+ * into many BDL entries and overflow the ring. Low-latency small periods
+ * and large buffers (32 periods) both remain available. */
+#define ZXR_CAP_PERIOD_BYTES_MAX SZ_4K
+#define ZXR_CAP_PERIODS_MAX 32
+#define ZXR_CAP_BUFFER_BYTES_MAX (ZXR_CAP_PERIODS_MAX * SZ_4K)
+#define ZXR_RATE_MAX_6CH	96000
+
+/* Windows' 5.1 order: FL FR FC LFE RL RR. Pin 0x10 carries C/LFE and
+ * pin 0x11 rear, the reverse of ALSA's default pin order.
+ */
+static const struct snd_pcm_chmap_elem zxr_chmaps[] = {
+	{ .channels = 2, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR } },
+	{ .channels = 6, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+				  SNDRV_CHMAP_FC, SNDRV_CHMAP_LFE,
+				  SNDRV_CHMAP_RL, SNDRV_CHMAP_RR } },
+	{ }
+};
+
+static const unsigned int zxr_ch_list[] = { 2, 6 };
+static const struct snd_pcm_hw_constraint_list zxr_ch_constraint = {
+	.count = ARRAY_SIZE(zxr_ch_list),
+	.list = zxr_ch_list,
+};
 
 static const struct snd_pcm_hardware zxr_pcm_hardware = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
@@ -26,11 +73,11 @@ static const struct snd_pcm_hardware zxr_pcm_hardware = {
 	.rate_max = 96000,
 	.channels_min = 2,
 	.channels_max = 2,
-	.buffer_bytes_max = CREATIVE_PCM_BDL_MAX * ZXR_PERIOD_BYTES,
-	.period_bytes_min = ZXR_PERIOD_BYTES,
-	.period_bytes_max = ZXR_PERIOD_BYTES,
+	.buffer_bytes_max = ZXR_BUFFER_BYTES_MAX,
+	.period_bytes_min = ZXR_PERIOD_BYTES_MIN,
+	.period_bytes_max = ZXR_PERIOD_BYTES_MAX,
 	.periods_min = 2,
-	.periods_max = CREATIVE_PCM_BDL_MAX,
+	.periods_max = ZXR_PERIODS_MAX,
 };
 
 static bool zxr_optical_available(struct creative_chip *chip);
@@ -95,6 +142,36 @@ static void zxr_pcm_format(struct creative_chip *chip, enum zxr_pcm_path path,
 	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
 }
 
+/* 5.1 is limited to 96 kHz; stereo keeps the 192 kHz rate. */
+static int zxr_rule_rate_by_ch(struct snd_pcm_hw_params *params,
+			       struct snd_pcm_hw_rule *rule)
+{
+	struct snd_interval *ch = hw_param_interval(params,
+						    SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_interval *rate = hw_param_interval(params,
+						      SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval merge = { .min = 44100, .max = ZXR_RATE_MAX_6CH,
+				      .integer = 1 };
+
+	if (ch->min <= 2)
+		return 0;
+	return snd_interval_refine(rate, &merge);
+}
+
+static int zxr_rule_ch_by_rate(struct snd_pcm_hw_params *params,
+			       struct snd_pcm_hw_rule *rule)
+{
+	struct snd_interval *ch = hw_param_interval(params,
+						    SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_interval *rate = hw_param_interval(params,
+						      SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval stereo = { .min = 2, .max = 2, .integer = 1 };
+
+	if (rate->min <= ZXR_RATE_MAX_6CH)
+		return 0;
+	return snd_interval_refine(ch, &stereo);
+}
+
 static int zxr_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
@@ -108,8 +185,9 @@ static int zxr_pcm_open(struct snd_pcm_substream *substream)
 		return err;
 	*hw = zxr_pcm_hardware;
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
-		hw->periods_max = CREATIVE_CAP_BDL_MAX;
-		hw->buffer_bytes_max = CREATIVE_CAP_BDL_MAX * ZXR_PERIOD_BYTES;
+		hw->periods_max = ZXR_CAP_PERIODS_MAX;
+		hw->buffer_bytes_max = ZXR_CAP_BUFFER_BYTES_MAX;
+		hw->period_bytes_max = ZXR_CAP_PERIOD_BYTES_MAX;
 	}
 	switch (path) {
 	case ZXR_PCM_OPTICAL:
@@ -119,6 +197,27 @@ static int zxr_pcm_open(struct snd_pcm_substream *substream)
 	case ZXR_PCM_PLAYBACK: /* DACs 0x02 and 0x06 both report 0x000a05e0 */
 		hw->rates |= SNDRV_PCM_RATE_192000;
 		hw->rate_max = 192000;
+		if (substream->pcm->device == 0) {
+			/* Processed PCM 0: stereo or 5.1 through the DSP. */
+			hw->channels_max = 6;
+			err = snd_pcm_hw_constraint_list(runtime, 0,
+					SNDRV_PCM_HW_PARAM_CHANNELS,
+					&zxr_ch_constraint);
+			if (err < 0)
+				return err;
+			err = snd_pcm_hw_rule_add(runtime, 0,
+					SNDRV_PCM_HW_PARAM_RATE,
+					zxr_rule_rate_by_ch, NULL,
+					SNDRV_PCM_HW_PARAM_CHANNELS, -1);
+			if (err < 0)
+				return err;
+			err = snd_pcm_hw_rule_add(runtime, 0,
+					SNDRV_PCM_HW_PARAM_CHANNELS,
+					zxr_rule_ch_by_rate, NULL,
+					SNDRV_PCM_HW_PARAM_RATE, -1);
+			if (err < 0)
+				return err;
+		}
 		break;
 	case ZXR_PCM_MIC: /* ADC 0x07: PCM capability 0x000a01e4 */
 		hw->rates |= SNDRV_PCM_RATE_16000;
@@ -129,16 +228,52 @@ static int zxr_pcm_open(struct snd_pcm_substream *substream)
 		hw->rates = SNDRV_PCM_RATE_48000;
 		hw->rate_min = 48000;
 		hw->rate_max = 48000;
+		/* Windows reconfigures this capture endpoint to 48 kHz / 6 ch
+		 * while its software encoder runs. The DSP's What U Hear tap
+		 * feeds ADC 0x0a with the speaker mix, so expose 2 or 6
+		 * channels (Windows order FL FR FC LFE RL RR). Two channels
+		 * keep the existing stereo apps unchanged.
+		 */
+		hw->channels_max = 6;
+		err = snd_pcm_hw_constraint_list(runtime, 0,
+				SNDRV_PCM_HW_PARAM_CHANNELS,
+				&zxr_ch_constraint);
+		if (err < 0)
+			return err;
+		/* Period range/step come from the generic BDL constraints
+		 * below; a 6-channel S32 frame is 24 bytes and the 128-byte
+		 * step keeps every period frame-aligned. */
 		break;
 	default:
 		return -EINVAL;
 	}
+	/* snd_pcm_hw_constraint_integer() returns >0 when it changed the
+	 * interval, 0 when it was already satisfied, and <0 on error; the
+	 * msbits helper returns 0 or <0. Only a negative value is an error.
+	 * Returning the positive value aborted open() before
+	 * playback_substream was set, so the IRQ handler never called
+	 * snd_pcm_period_elapsed() and every write/drain timed out (~one
+	 * buffer) with -EIO.
+	 */
 	err = snd_pcm_hw_constraint_msbits(runtime, 0, 32, 24);
-	if (err)
+	if (err < 0)
 		return err;
 	err = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
-	if (err)
+	if (err < 0)
 		return err;
+	/* BDL entry addresses are 128-byte aligned; a period and the ring
+	 * built from it must keep that alignment at every entry start. */
+	err = snd_pcm_hw_constraint_step(runtime, 0,
+					SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
+					ZXR_PERIOD_BYTES_STEP);
+	if (err < 0)
+		return err;
+	err = snd_pcm_hw_constraint_step(runtime, 0,
+					SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
+					ZXR_PERIOD_BYTES_STEP);
+	if (err < 0)
+		return err;
+	err = 0;
 	if (path == ZXR_PCM_OPTICAL) {
 		mutex_lock(&chip->zxr_mutex);
 		/* PCM 4 and PCM 5 share one DMA descriptor and converter. */
@@ -190,10 +325,15 @@ static int zxr_pcm_close(struct snd_pcm_substream *substream)
 		mutex_lock(&chip->zxr_mutex);
 		WRITE_ONCE(chip->capture_substream, NULL);
 		mutex_unlock(&chip->zxr_mutex);
+		/* The hardware monitor outlives a recording: keep its loopbacks
+		 * applied if it is on. */
+		creative_zxr_monitor_sync(chip);
 	} else {
 		mutex_lock(&chip->zxr_mutex);
 		if (!zxr_pcm_ready(chip, path))
 			creative_zxr_unbind_playback(chip);
+		if (chip->zxr_reneg_runtime == substream->runtime)
+			chip->zxr_reneg_runtime = NULL;
 		WRITE_ONCE(chip->playback_substream, NULL);
 		mutex_unlock(&chip->zxr_mutex);
 	}
@@ -238,8 +378,11 @@ int creative_zxr_stop_playback(struct creative_chip *chip, bool reprepare)
 		zxr_pcm_format(chip, ZXR_PCM_PLAYBACK, 0);
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
-	if (!zxr_stop_sd(chip, chip->playback_stream_base))
+	if (!zxr_stop_sd(chip, chip->playback_stream_base)) {
+		dev_warn_ratelimited(chip->dev, "ZxR: PCM stop failed at base %#x\n",
+				     chip->playback_stream_base);
 		return creative_ae9_gone(chip, "ZxR playback stop") ? -ENODEV : -EIO;
+	}
 	return creative_ae9_dead(chip) ? -ENODEV : 0;
 }
 
@@ -383,6 +526,58 @@ static __le32 *zxr_pcm_bdl(struct creative_chip *chip, enum zxr_pcm_path path,
 	return chip->playback_bdl;
 }
 
+/*
+ * Fill a period layout into a BDL. A CTHDA entry stops at a 4 KiB page
+ * boundary, so a period that starts or ends inside a page uses more than
+ * one entry; the entry that ends the period gets the completion interrupt.
+ * Returns the entry count, or -EINVAL if it would exceed max_entries.
+ * bdl == NULL only counts the entries.
+ */
+int creative_zxr_bdl_fill(__le32 *bdl, unsigned int period,
+			  unsigned int periods, dma_addr_t addr,
+			  unsigned int max_entries)
+{
+	unsigned int entries = 0, i;
+
+	for (i = 0; i < periods; i++) {
+		unsigned int left = period;
+
+		while (left) {
+			unsigned int chunk = min_t(unsigned int, left,
+					ZXR_BDL_ENTRY_BYTES -
+					(addr & (ZXR_BDL_ENTRY_BYTES - 1)));
+
+			if (entries >= max_entries)
+				return -EINVAL;
+			if (bdl) {
+				*bdl++ = cpu_to_le32(lower_32_bits(addr));
+				*bdl++ = cpu_to_le32(upper_32_bits(addr));
+				*bdl++ = cpu_to_le32(chunk);
+				*bdl++ = cpu_to_le32(chunk == left);
+			}
+			addr += chunk;
+			left -= chunk;
+			entries++;
+		}
+	}
+	return entries;
+}
+
+static unsigned int zxr_bdl_entries(unsigned int period, unsigned int periods,
+				    dma_addr_t addr, unsigned int max_entries)
+{
+	int entries = creative_zxr_bdl_fill(NULL, period, periods, addr,
+					    max_entries);
+
+	return entries < 0 ? max_entries + 1 : entries;
+}
+
+static unsigned int zxr_bdl_max(struct snd_pcm_substream *substream)
+{
+	return substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
+	       CREATIVE_PCM_BDL_MAX : CREATIVE_CAP_BDL_MAX;
+}
+
 static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params)
 {
@@ -390,15 +585,36 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	enum zxr_pcm_path path = zxr_pcm_path(substream);
 	unsigned int base = zxr_pcm_base(chip, path);
+	unsigned int period = params_period_bytes(params);
+	unsigned int periods = params_periods(params);
+	unsigned int bytes = params_buffer_bytes(params);
+	unsigned int bdl_max = zxr_bdl_max(substream);
 	int err;
 
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
 	err = zxr_card_ready(chip);
+	if (!err && (!period || !periods || period < ZXR_PERIOD_BYTES_MIN))
+		err = -EINVAL;
+	if (!err && bytes != period * periods)
+		err = -EINVAL;
+	/* The ring is page-aligned (checked below), so counting from offset
+	 * zero matches the address prepare() will use. */
+	if (!err && zxr_bdl_entries(period, periods, 0, bdl_max) > bdl_max)
+		err = -EINVAL;
 	if (!err && path == ZXR_PCM_OPTICAL && !zxr_optical_available(chip))
 		err = -ENODEV;
 	if (!err && chip->zxr_retained[path].bdl)
 		err = -EBUSY;
+	/* Direct Stereo bypasses the DSP and its 5.1 route, so only a stereo
+	 * stream can run on it. Reject a wider stream before any hardware or
+	 * DMA state is touched. prepare() repeats the check because Output
+	 * Select can change between hw_params and prepare.
+	 */
+	if (!err && path == ZXR_PCM_PLAYBACK &&
+	    chip->zxr_output == ZXR_DIRECT && params_channels(params) != 2)
+		err = -EINVAL;
+
 	err = err ?: zxr_pcm_fence(chip, base);
 	if (err)
 		goto out;
@@ -422,7 +638,7 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 	} else {
 		err = creative_ae9_pcm_hw_params(substream, params);
 	}
-	if (!err && (!IS_ALIGNED(runtime->dma_addr, ZXR_PERIOD_BYTES) ||
+	if (!err && (!IS_ALIGNED(runtime->dma_addr, ZXR_BDL_ENTRY_BYTES) ||
 		     runtime->dma_buffer_p->bytes <
 		     ae9_dma_size(chip, params_buffer_bytes(params)))) {
 		zxr_pcm_free_bdl(chip, path);
@@ -480,15 +696,18 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	unsigned int base = zxr_pcm_base(chip, path);
 	unsigned int tag = path == ZXR_PCM_MIC ? ZXR_CAPTURE_TAG :
 			   chip->playback_stream_tag;
-	unsigned int max_periods = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
-				   CREATIVE_PCM_BDL_MAX : CREATIVE_CAP_BDL_MAX;
+	unsigned int max_periods = zxr_bdl_max(substream);
+	unsigned int bdl_max = max_periods;
 	unsigned int bytes = snd_pcm_lib_buffer_bytes(substream);
+	unsigned int period = snd_pcm_lib_period_bytes(substream);
+	unsigned int frame = snd_pcm_format_physical_width(runtime->format) / 8 *
+			     runtime->channels;
 	u16 format = creative_ae9_stream_format(runtime->channels,
 			runtime->format == SNDRV_PCM_FORMAT_S16_LE ? 16 : 24,
 			runtime->rate);
 	dma_addr_t bdl_dma;
 	__le32 *bdl;
-	unsigned int i;
+	unsigned int entries = 0;
 	int err;
 
 	mutex_lock(&chip->zxr_mutex);
@@ -502,14 +721,30 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 			goto out;
 	}
 	if (path == ZXR_PCM_PLAYBACK) {
-		/* ACP probes both PCMs before selecting an output. Report the
-		 * format, but leave START gated for the unselected PCM.
+		/* PCM 0 ("ZxR ACM") plays every output: the processed DSP
+		 * route in Headphones and Speakers, and the Direct converter
+		 * when Output Select is Direct Stereo. PCM 1 remains the raw
+		 * ALSA Direct-only interface; while it is selected for a
+		 * processed output, leave START gated (as before).
 		 */
-		if ((substream->pcm->device == ZXR_DIRECT_PCM) !=
-		    (chip->zxr_output == ZXR_DIRECT))
+		if (substream->pcm->device == ZXR_DIRECT_PCM &&
+		    chip->zxr_output != ZXR_DIRECT)
 			goto out;
 		if (!chip->zxr_output_valid) {
 			err = -EIO;
+			goto out;
+		}
+		/* Direct Stereo has no DSP mixer, so it is stereo only. */
+		if (chip->zxr_output == ZXR_DIRECT && runtime->channels != 2) {
+			err = -EINVAL;
+			goto out;
+		}
+		/* Refuse only the stale runtime that was live in Direct; a
+		 * fresh 192 kHz stream on the processed path is unchanged. */
+		if (chip->zxr_reneg_runtime == runtime &&
+		    chip->zxr_output != ZXR_DIRECT && runtime->rate > 96000) {
+			chip->zxr_reneg_runtime = NULL;
+			err = -EINVAL;
 			goto out;
 		}
 	}
@@ -518,9 +753,13 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 		goto out;
 
 	bdl = zxr_pcm_bdl(chip, path, &bdl_dma);
-	if (!bdl || runtime->periods < 2 || runtime->periods > max_periods ||
-	    bytes != ZXR_PERIOD_BYTES * runtime->periods ||
-	    snd_pcm_lib_period_bytes(substream) != ZXR_PERIOD_BYTES) {
+	if (!bdl || !frame || runtime->periods < 2 ||
+	    runtime->periods > max_periods ||
+	    period < ZXR_PERIOD_BYTES_MIN ||
+	    period % frame || period % ZXR_PERIOD_BYTES_STEP ||
+	    bytes != period * runtime->periods ||
+	    zxr_bdl_entries(period, runtime->periods, runtime->dma_addr,
+			    bdl_max) > bdl_max) {
 		err = -EINVAL;
 		goto out;
 	}
@@ -535,20 +774,19 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 			goto out;
 	}
 	creative_ae9_stream_reset(chip, base);
-	for (i = 0; i < runtime->periods; i++) {
-		dma_addr_t addr = runtime->dma_addr + i * ZXR_PERIOD_BYTES;
-
-		*bdl++ = cpu_to_le32(lower_32_bits(addr));
-		*bdl++ = cpu_to_le32(upper_32_bits(addr));
-		*bdl++ = cpu_to_le32(ZXR_PERIOD_BYTES);
-		*bdl++ = cpu_to_le32(1);
+	err = creative_zxr_bdl_fill(bdl, period, runtime->periods,
+				    runtime->dma_addr, bdl_max);
+	if (err < 0) {
+		err = -EINVAL;
+		goto out;
 	}
+	entries = err;
 	/* Publish the BDL before handing its address to the controller. */
 	wmb();
 	creative_hda_writel(chip, base + AZX_REG_SD_CTL, tag << 20);
 	creative_hda_writeb(chip, base + AZX_REG_SD_STS, SD_INT_MASK);
 	creative_hda_writel(chip, base + AZX_REG_SD_CBL, bytes);
-	creative_hda_writew(chip, base + AZX_REG_SD_LVI, runtime->periods - 1);
+	creative_hda_writew(chip, base + AZX_REG_SD_LVI, entries - 1);
 	creative_hda_writew(chip, base + AZX_REG_SD_FORMAT, format);
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPL, lower_32_bits(bdl_dma));
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPU, upper_32_bits(bdl_dma));
@@ -580,6 +818,15 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 		dev_warn_ratelimited(chip->dev, "ZxR: What U Hear ADC detach failed\n");
 	if (!err && path != ZXR_PCM_OPTICAL)
 		zxr_pcm_format(chip, path, format);
+	/* Speaker Config follows a stream that is still playing 1.5 s later,
+	 * as on the AE-9: PipeWire probes profiles at login, so a short-lived
+	 * 6-channel open must not flip the DSP.
+	 */
+	if (!err && path == ZXR_PCM_PLAYBACK && chip->zxr_output != ZXR_DIRECT) {
+		chip->spk_follow_ch = runtime->channels;
+		mod_delayed_work(chip->wq, &chip->spk_follow_work,
+				 msecs_to_jiffies(1500));
+	}
 out:
 	mutex_unlock(&chip->zxr_mutex);
 	return err;
@@ -655,7 +902,7 @@ static void zxr_wuh_pcm_free(struct snd_pcm *pcm)
 
 static void zxr_wuh_pcm_init(struct creative_chip *chip)
 {
-	size_t buffer = ae9_dma_size(chip, CREATIVE_CAP_BDL_MAX * ZXR_PERIOD_BYTES);
+	size_t buffer = ae9_dma_size(chip, ZXR_CAP_BUFFER_BYTES_MAX);
 	struct snd_pcm *pcm;
 	int err;
 
@@ -674,10 +921,16 @@ static void zxr_wuh_pcm_init(struct creative_chip *chip)
 	pcm->private_free = zxr_wuh_pcm_free;
 	ae9_pcm_track(chip, pcm);
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &zxr_pcm_ops);
+	err = snd_pcm_add_chmap_ctls(pcm, SNDRV_PCM_STREAM_CAPTURE,
+				     zxr_chmaps, 6, 0, NULL);
+	if (err < 0)
+		dev_warn(chip->dev,
+			 "ZxR: What U Hear channel map unavailable (%d)\n",
+			 err);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, chip->dev,
 					     buffer, buffer);
 	WRITE_ONCE(chip->zxr_wuh_pcm, pcm);
-	dev_info(chip->dev, "ZxR: PCM 2 is What U Hear (48 kHz stereo)\n");
+	dev_info(chip->dev, "ZxR: PCM 2 is What U Hear (48 kHz stereo or 5.1)\n");
 }
 
 static bool zxr_optical_available(struct creative_chip *chip)
@@ -695,6 +948,56 @@ static bool zxr_optical_available(struct creative_chip *chip)
 	       inputs + outputs > CREATIVE_OPT_STREAM_IDX;
 }
 
+/*
+ * The DBpro input converters (codec 2 ADC 0x09 / pin 0x0e for TOSLINK, ADC
+ * 0x08 / pin 0x11 for the RCA jacks) each need one HDA input descriptor.
+ * The first is free at 0xa0; the second is 0xe0 and is only usable when the
+ * controller reports four input descriptors (otherwise it is the first
+ * playback descriptor).
+ *
+ * The PCMs are registered even when the DBpro is absent at probe: a capture
+ * prepare then finds/wakes it (creative_zxr_dbpro_ready), so a DBpro that
+ * connects or wakes later still works. Opening one while it is absent
+ * succeeds, and prepare returns -ENODEV.
+ */
+static bool zxr_dbpro_input_available(struct creative_chip *chip,
+				      unsigned int slot)
+{
+	unsigned int idx = slot == ZXR_XCAP_OPTICAL_IN ? 1 : 3;
+	unsigned int base = CREATIVE_CAP_STREAM_BASE + 0x20 * idx;
+
+	return base < chip->playback_stream_base;
+}
+
+static void zxr_dbpro_capture_init(struct creative_chip *chip)
+{
+	/*
+	 * Register the DBpro capture PCMs only when the board was present at
+	 * probe (STATESTS bit 2; a merely asleep DBpro still sets it). Without
+	 * it, WirePlumber probing the profiles would open PCM 3/6, hit the
+	 * -ENODEV prepare, and then send the hw_free verbs to the absent codec
+	 * (two ~100 ms timeouts per close, enough to mark the card hung).
+	 */
+	if (!(chip->codec_mask & BIT(ZXR_DBPRO_CAD))) {
+		dev_info(chip->dev,
+			 "ZxR: DBpro not present at probe; PCM 3/6 not registered\n");
+		return;
+	}
+	if (zxr_dbpro_input_available(chip, ZXR_XCAP_OPTICAL_IN) &&
+	    !creative_ae9_xcap_new_device(chip, ZXR_XCAP_OPTICAL_IN,
+					  ZXR_OPTICAL_IN_PCM))
+		dev_info(chip->dev,
+			 "ZxR: PCM 3 is DBpro optical in (48 kHz stereo)\n");
+	if (zxr_dbpro_input_available(chip, ZXR_XCAP_LINE_IN) &&
+	    !creative_ae9_xcap_new_device(chip, ZXR_XCAP_LINE_IN,
+					  ZXR_LINE_IN_PCM))
+		dev_info(chip->dev,
+			 "ZxR: PCM 6 is DBpro RCA line in (48 kHz stereo)\n");
+	else if (!zxr_dbpro_input_available(chip, ZXR_XCAP_LINE_IN))
+		dev_info(chip->dev,
+			 "ZxR: no free input descriptor for DBpro line in\n");
+}
+
 static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 {
 	struct snd_pcm *pcm;
@@ -702,7 +1005,7 @@ static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 
 	if (!zxr_optical_available(chip))
 		return;
-	err = snd_pcm_new(chip->card, "ZxR Optical Out", ZXR_OPTICAL_PCM,
+	err = snd_pcm_new(chip->card, "Sound Blaster ZxR DBpro Optical Out", ZXR_OPTICAL_PCM,
 			  1, 0, &pcm);
 	if (!err) {
 		err = creative_ae9_opt_iec958_new(chip, pcm->device);
@@ -713,20 +1016,20 @@ static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 		dev_warn(chip->dev, "ZxR: optical PCM unavailable (%d)\n", err);
 		return;
 	}
-	strscpy(pcm->name, "ZxR Optical Out", sizeof(pcm->name));
+	strscpy(pcm->name, "Sound Blaster ZxR DBpro Optical Out", sizeof(pcm->name));
 	pcm->private_data = chip;
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &zxr_pcm_ops);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,
 					      chip->dev, buffer, buffer);
 	ae9_pcm_track(chip, pcm);
 
-	err = snd_pcm_new(chip->card, "ZxR Optical Passthrough", ZXR_PASSTHROUGH_PCM,
+	err = snd_pcm_new(chip->card, "Sound Blaster ZxR DBpro Optical Passthrough", ZXR_PASSTHROUGH_PCM,
 			  1, 0, &pcm);
 	if (err) {
 		dev_warn(chip->dev, "ZxR: optical passthrough PCM unavailable (%d)\n", err);
 		return;
 	}
-	strscpy(pcm->name, "ZxR Optical Passthrough", sizeof(pcm->name));
+	strscpy(pcm->name, "Sound Blaster ZxR DBpro Optical Passthrough", sizeof(pcm->name));
 	pcm->private_data = chip;
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &zxr_pcm_ops);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,
@@ -736,7 +1039,7 @@ static void zxr_optical_pcm_init(struct creative_chip *chip, size_t buffer)
 
 int creative_zxr_pcm_init(struct creative_chip *chip)
 {
-	size_t buffer = ae9_dma_size(chip, CREATIVE_PCM_BDL_MAX * ZXR_PERIOD_BYTES);
+	size_t buffer = ae9_dma_size(chip, CREATIVE_PCM_BDL_MAX * ZXR_BDL_ENTRY_BYTES);
 	struct snd_pcm *pcm;
 	int err;
 
@@ -751,6 +1054,11 @@ int creative_zxr_pcm_init(struct creative_chip *chip)
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &zxr_pcm_ops);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, chip->dev,
 					     buffer, buffer);
+	err = snd_pcm_add_chmap_ctls(pcm, SNDRV_PCM_STREAM_PLAYBACK,
+				     zxr_chmaps, 6, 0, NULL);
+	if (err < 0)
+		dev_warn(chip->dev, "ZxR: playback channel map unavailable (%d)\n",
+			 err);
 	chip->pcm = pcm;
 	err = snd_pcm_new(chip->card, "ZxR Direct Stereo", ZXR_DIRECT_PCM, 1, 0,
 			  &pcm);
@@ -764,6 +1072,7 @@ int creative_zxr_pcm_init(struct creative_chip *chip)
 					     0, buffer);
 	zxr_wuh_pcm_init(chip);
 	zxr_optical_pcm_init(chip, buffer);
+	zxr_dbpro_capture_init(chip);
 	return 0;
 }
 

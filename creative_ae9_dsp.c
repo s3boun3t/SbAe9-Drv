@@ -2860,14 +2860,14 @@ static int dspxfr_one_seg(struct creative_chip *chip,
 	return 0;
 }
 
-static int dspxfr_image(struct creative_chip *chip,
-			const struct ae9_dsp_image_seg *fls_data,
-			unsigned int sample_rate, unsigned short channels)
+static int dspxfr_image_chan(struct creative_chip *chip,
+			     const struct ae9_dsp_image_seg *fls_data,
+			     unsigned int sample_rate, unsigned short channels,
+			     unsigned int dma_chan)
 {
 	struct ae9_dma_engine dma;
 	unsigned short hda_format;
 	unsigned int response, port_map_mask = 0;
-	unsigned int dma_chan = 0;
 	int status;
 
 	memset(&dma, 0, sizeof(dma));
@@ -2956,6 +2956,19 @@ unbind:
 exit:
 	dma_cleanup(&dma);
 	return status;
+}
+
+/*
+ * The AE-9 and the default ZxR path transfer with DSP DMA channel 0. The
+ * Windows ZxR overlay transfer uses the channel it allocates with
+ * MASTERCONTROL 0x0a, so the ZxR experiment calls the channel-taking
+ * variant directly.
+ */
+static int dspxfr_image(struct creative_chip *chip,
+			const struct ae9_dsp_image_seg *fls_data,
+			unsigned int sample_rate, unsigned short channels)
+{
+	return dspxfr_image_chan(chip, fls_data, sample_rate, channels, 0);
 }
 
 static int dspload_image(struct creative_chip *chip,
@@ -3917,7 +3930,9 @@ void creative_ae9_cv_apply(struct creative_chip *chip)
 	 * on a 48 kHz stream (Windows records 0x31 with it), with the ADC
 	 * bound again after the route, as at a recording start.
 	 */
-	if (chip->capture_substream && chip->cap_start_sent) {
+	/* not for the AE-7's Line-In recording: ADC 0x08 (cap_adc), no voice
+	 * processor, and ADC 0x07 must stay unbound under it */
+	if (chip->capture_substream && chip->cap_start_sent && !chip->cap_adc) {
 		struct snd_pcm_runtime *rt = chip->capture_substream->runtime;
 
 		bool in = AE9_CV_WANT(chip) && !cv->route_on && rt && rt->rate == 48000;

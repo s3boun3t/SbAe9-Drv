@@ -84,7 +84,7 @@ static int zxr_set_output_pin(struct creative_chip *chip, u8 nid, u16 mode)
 static int zxr_mute_pins(struct creative_chip *chip)
 {
 	static const u8 pins[] = { ZXR_ACM_HP_PIN, ZXR_REAR_HP_PIN,
-				   ZXR_FRONT_PIN, 0x11 };
+				   ZXR_FRONT_PIN, ZXR_REAR_SURR_PIN };
 	unsigned int i;
 	int err;
 
@@ -94,6 +94,20 @@ static int zxr_mute_pins(struct creative_chip *chip)
 			return err;
 	}
 	return zxr_write(chip, ZXR_FRONT_PIN, AC_VERB_SET_EAPD_BTLENABLE, 0);
+}
+
+/*
+ * Best-effort safety stop after a failed output switch: mute all three GPIO
+ * amp lines and the two analog output pins. The caller returns the original
+ * error, so the upper layer repeats its own mute.
+ */
+static void zxr_force_amps_off(struct creative_chip *chip)
+{
+	zxr_gpio_command(chip, 0x002); /* front amp off */
+	zxr_gpio_command(chip, 0x003); /* surround amp off */
+	zxr_gpio_command(chip, 0x005); /* HP amp off */
+	zxr_set_output_pin(chip, ZXR_FRONT_PIN, 0);
+	zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, 0);
 }
 
 /* ca0132_init_verbs0/1 as used by QUIRK_ZXR, before the firmware. */
@@ -123,6 +137,66 @@ static int zxr_init_verbs(struct creative_chip *chip)
 		err = zxr_chip_verb(chip, init[i].verb, init[i].value);
 		if (err)
 			return err;
+	}
+	return 0;
+}
+
+/*
+ * ZxR pin configuration defaults from ctHda.inf [PinConfig.AddReg],
+ * PinConfig\11020033 (byte-for-byte identical in the 2014 and 2020
+ * packages). Windows applies these through ctHda!0x80dc (HDA verbs
+ * 0x71c..0x71f) for every node; Linux used to leave the codec/BIOS
+ * defaults, so pins 0x0c/0x0e (which the ZxR marks "no physical
+ * connection") kept jack-detect-capable defaults.
+ */
+static const struct {
+	u8 nid;
+	u32 cfg;
+} zxr_pin_configs[] = {
+	{ 0x0b, 0x01047110 },	/* Port G: line out, RCA (front L/R) */
+	{ 0x0c, 0x414510f0 },	/* S/PDIF out 1: no physical connection */
+	{ 0x0d, 0x014510f0 },	/* digital out: optical */
+	{ 0x0e, 0x41c520f0 },	/* S/PDIF in: no physical connection */
+	{ 0x0f, 0x0122711f },	/* Port A: rear headphone */
+	{ 0x10, 0x01017111 },	/* Port D: center/LFE or front-panel HP */
+	{ 0x11, 0x01017114 },	/* Port B: line/mic in 2 or rear L/R */
+	{ 0x12, 0x01a271f0 },	/* Port C: line in 1 */
+	{ 0x13, 0x908700f0 },	/* What U Hear in */
+};
+
+static int zxr_set_pin_configs(struct creative_chip *chip)
+{
+	unsigned int i, byte;
+	u32 cfg, got;
+	int err;
+
+	for (i = 0; i < ARRAY_SIZE(zxr_pin_configs); i++) {
+		cfg = zxr_pin_configs[i].cfg;
+		for (byte = 0; byte < 4; byte++, cfg >>= 8) {
+			err = zxr_write(chip, zxr_pin_configs[i].nid,
+					AC_VERB_SET_CONFIG_DEFAULT_BYTES_0 + byte,
+					cfg & 0xff);
+			if (err)
+				return err;
+		}
+	}
+
+	/* Read back, as mainline's set_pincfg() does; a mismatch is a
+	 * diagnostic, not a reason to abort bring-up.
+	 */
+	for (i = 0; i < ARRAY_SIZE(zxr_pin_configs); i++) {
+		err = zxr_read(chip, ZXR_MAIN_CAD, zxr_pin_configs[i].nid,
+			       AC_VERB_GET_CONFIG_DEFAULT, 0, &got);
+		if (err) {
+			dev_warn(chip->dev,
+				 "ZxR: pin 0x%02x config default read failed (%d)\n",
+				 zxr_pin_configs[i].nid, err);
+		} else if (got != zxr_pin_configs[i].cfg) {
+			dev_warn(chip->dev,
+				 "ZxR: pin 0x%02x config default %#010x, expected %#010x\n",
+				 zxr_pin_configs[i].nid, got,
+				 zxr_pin_configs[i].cfg);
+		}
 	}
 	return 0;
 }
@@ -214,6 +288,7 @@ static int zxr_log_codec_power(struct creative_chip *chip, const char *stage,
 static int zxr_set_capture(struct creative_chip *chip, const u8 volume[2],
 			   bool enabled);
 static int zxr_set_mic_boost(struct creative_chip *chip, u8 boost);
+static void zxr_monitor_sync(struct creative_chip *chip);
 
 int creative_zxr_prepare_capture(struct creative_chip *chip, u8 binding)
 {
@@ -256,6 +331,8 @@ int creative_zxr_prepare_capture(struct creative_chip *chip, u8 binding)
 	err = err ?: zxr_apply_infx(chip, &chip->zxr_infx_requested, binding);
 	if (err)
 		return err;
+	/* InFX can rebuild the mic route: re-assert the monitor loopbacks. */
+	zxr_monitor_sync(chip);
 
 	/* Replay the ADC mute transition once, after the final route is bound. */
 	if (!chip->zxr_capture_primed) {
@@ -326,28 +403,40 @@ static int zxr_wake_codec_node(struct creative_chip *chip, u8 cad, u8 nid,
 			       ktime_t deadline, bool *stayed_asleep)
 {
 	unsigned int interval = cad == ZXR_DBPRO_CAD ? 10000 : 1000;
+	bool dbpro = cad == ZXR_DBPRO_CAD;
 	s64 timeout = 50000;
-	u32 state;
+	u32 state = 0;
 	int err, io_err;
 
 	err = zxr_read(chip, cad, nid, AC_VERB_GET_POWER_STATE, 0, &state);
-	if (err)
+	if (err && !dbpro)
 		return dev_err_probe(chip->dev, err,
 				     "ZxR: power read failed for cad=%u nid=%#04x\n",
 				     cad, nid);
-	if (zxr_power_is_d0(state))
+	if (!err && zxr_power_is_d0(state))
 		return 0;
 	if (deadline && ktime_compare(ktime_get(), deadline) >= 0)
 		goto timeout;
 
-	if (FIELD_GET(AC_PWRST_SETTING, state) != AC_PWRST_D0) {
-		dev_info(chip->dev,
-			 "ZxR: request D0 cad=%u nid=%#04x raw=0x%08x\n",
-			 cad, nid, state);
-		err = zxr_read(chip, cad, nid, AC_VERB_SET_POWER_STATE,
-			       AC_PWRST_D0, &state);
-		if (err)
-			return dev_err_probe(chip->dev, err,
+	if (err || FIELD_GET(AC_PWRST_SETTING, state) != AC_PWRST_D0) {
+		if (!err)
+			dev_info(chip->dev,
+				 "ZxR: request D0 cad=%u nid=%#04x raw=0x%08x\n",
+				 cad, nid, state);
+		else
+			dev_dbg(chip->dev,
+				"ZxR: DBpro power read failed at nid=%#04x (%d); trying D0 anyway\n",
+				nid, err);
+		io_err = zxr_read(chip, cad, nid, AC_VERB_SET_POWER_STATE,
+				  AC_PWRST_D0, &state);
+		/*
+		 * A DBpro that went to sleep can miss both the state read and
+		 * the acknowledgement of the wake write (the write may still
+		 * have landed). Poll below instead of giving up here. Every
+		 * other codec keeps the old fail-fast behaviour.
+		 */
+		if (io_err && !dbpro)
+			return dev_err_probe(chip->dev, io_err,
 					     "ZxR: D0 request failed for cad=%u nid=%#04x\n",
 					     cad, nid);
 	}
@@ -423,13 +512,112 @@ static int zxr_wake_codec(struct creative_chip *chip)
 	return 0;
 }
 
+/*
+ * PMR1 / PDSNS. Windows' boot path (ctHda!0x9e88) reads chip register
+ * 0x18b030 and, because the ZxR INF sets PMR1_PDSNS=1 (and leaves
+ * PMR1_SNSP unset), sets bit 4 and writes it back without touching bit 3
+ * (13-dsp-command-map.md 3.6). Preserve every other bit and do not copy the
+ * AE-9's 0x27, which is that board's warm-state value. This is a ZxR-only
+ * helper: the AE-7/AE-9 path keeps its own cold-chipio sequence.
+ */
+static int zxr_pmr1(struct creative_chip *chip)
+{
+	u32 reg, new;
+	int err;
+
+	err = creative_dsp_chipio_read(chip, 0x18b030, &reg);
+	if (err)
+		return err;
+	/* A failed data read is reported as all ones by the transport. */
+	if (reg == U32_MAX)
+		return -EIO;
+	new = reg | BIT(4);
+	err = creative_dsp_chipio_write(chip, 0x18b030, new);
+	if (!err)
+		dev_info(chip->dev, "ZxR: PMR1 0x18b030 %#x -> %#x (PDSNS)\n",
+			 reg, new);
+	return err;
+}
+
+/*
+ * Windows' stream-engine hold bit. ctHda.sys reads chip register 0x18b008,
+ * sets bit 3, writes it back and then writes it with bit 3 cleared (the
+ * set-then-clear pulse at a playback/output transition; VA 0x1a085 / RVA
+ * 0xa085), and clears bit 3 at stop (VA 0x1f637 / RVA 0xf637). The default
+ * ctefx.bin path never writes this register; the Windows image can leave the
+ * engine held after boot, which fits "handshake OK, card registers, no
+ * audio". Only called through creative_zxr_winfw_abi().
+ */
+#define ZXR_WIN_HOLD_REG	0x18b008
+#define ZXR_WIN_HOLD_BIT	3
+
+static int zxr_win_hold_update(struct creative_chip *chip, bool set,
+			       const char *stage)
+{
+	u32 reg, new;
+	int err;
+
+	err = creative_dsp_chipio_read(chip, ZXR_WIN_HOLD_REG, &reg);
+	if (err || reg == U32_MAX)
+		return err ?: -EIO;
+	new = set ? (reg | BIT(ZXR_WIN_HOLD_BIT)) :
+		    (reg & ~BIT(ZXR_WIN_HOLD_BIT));
+	err = creative_dsp_chipio_write(chip, ZXR_WIN_HOLD_REG, new);
+	if (err) {
+		dev_warn(chip->dev,
+			 "ZxR winfw-abi: %s 0x%06x %#x -> %#x failed (%d)\n",
+			 stage, ZXR_WIN_HOLD_REG, reg, new, err);
+		return err;
+	}
+	dev_info(chip->dev,
+		 "ZxR winfw-abi: %s 0x%06x %#x -> %#x (bit %u %s)\n",
+		 stage, ZXR_WIN_HOLD_REG, reg, new, ZXR_WIN_HOLD_BIT,
+		 set ? "set" : "clear");
+	return 0;
+}
+
+/* The exact Windows read / OR 0x08 / write / AND ~0x08 / write pulse. */
+static int zxr_win_hold_pulse(struct creative_chip *chip, const char *stage)
+{
+	u32 reg, set_val, clear_val;
+	int err;
+
+	err = creative_dsp_chipio_read(chip, ZXR_WIN_HOLD_REG, &reg);
+	if (err || reg == U32_MAX)
+		return err ?: -EIO;
+	set_val = reg | BIT(ZXR_WIN_HOLD_BIT);
+	clear_val = set_val & ~BIT(ZXR_WIN_HOLD_BIT);
+	err = creative_dsp_chipio_write(chip, ZXR_WIN_HOLD_REG, set_val);
+	err = err ?: creative_dsp_chipio_write(chip, ZXR_WIN_HOLD_REG,
+					      clear_val);
+	if (err) {
+		dev_warn(chip->dev,
+			 "ZxR winfw-abi: %s 0x%06x pulse %#x -> %#x -> %#x failed (%d)\n",
+			 stage, ZXR_WIN_HOLD_REG, reg, set_val, clear_val, err);
+		return err;
+	}
+	dev_info(chip->dev,
+		 "ZxR winfw-abi: %s 0x%06x pulse %#x -> %#x -> %#x (bit %u set then clear)\n",
+		 stage, ZXR_WIN_HOLD_REG, reg, set_val, clear_val,
+		 ZXR_WIN_HOLD_BIT);
+	return 0;
+}
+
 static int zxr_prepare_codec(struct creative_chip *chip)
 {
+	/*
+	 * Port D's 10 kOhm load stays off: ctHda.inf sets only the global
+	 * PortA10KOhmLoad=1 and never PortD10KOhmLoad, so the Windows ZxR
+	 * runs with port A enabled and port D disabled (ctHda!0x9e88).
+	 * PMR1 0x18b030 is programmed after the codec reset by zxr_pmr1(),
+	 * from the decoded Windows read-modify-write (bit 4 PDSNS=1, bit 3
+	 * SNSP untouched).
+	 */
 	static const u8 flags[] = {
 		0x80 | CONTROL_FLAG_DSP_96KHZ, 0x80 | CONTROL_FLAG_DAC_96KHZ,
 		0x80 | CONTROL_FLAG_ADC_B_96KHZ, 0x80 | CONTROL_FLAG_ADC_C_96KHZ,
 		0x80 | CONTROL_FLAG_SRC_RATE_96KHZ, CONTROL_FLAG_IDLE_ENABLE,
-		CONTROL_FLAG_SPDIF2OUT, CONTROL_FLAG_PORT_D_10KOHM_LOAD,
+		CONTROL_FLAG_SPDIF2OUT,
 		0x80 | CONTROL_FLAG_PORT_A_10KOHM_LOAD,
 	};
 	bool mic_asleep = false;
@@ -454,6 +642,8 @@ static int zxr_prepare_codec(struct creative_chip *chip)
 	if (!err)
 		zxr_log_codec_power(chip, "after-reset", false);
 	err = err ?: zxr_mute_pins(chip);
+	err = err ?: zxr_pmr1(chip);
+	err = err ?: zxr_set_pin_configs(chip);
 	/*
 	 * Mic nodes that were already in D3 can remain asleep after the
 	 * group reset. Wake the pin before its converter.
@@ -510,6 +700,103 @@ static int zxr_scp(struct creative_chip *chip, u8 module, u8 request, u32 value)
 	return creative_dsp_scp_send(chip, hdr, &value, 1);
 }
 
+/*
+ * Mic monitoring. Module 0x37 requests 8 and 0x10 are the DSP's two internal
+ * input-to-output loopbacks. They are off at 1.0 (upstream's
+ * sbz_setup_defaults() writes both to FLOAT_ONE, "Sets internal input
+ * loopback to off, used to have a switch to enable input loopback, but turned
+ * out to be way too buggy"), so writing 0 mixes the captured mic into the
+ * DSP output with no host round trip. The selected output's pin alone decides
+ * whether that reaches the ACM headphones or the front RCA speakers: the
+ * other pin is muted by zxr_mute_pins() on every output change.
+ *
+ * Windows has a "Mic Monitoring Volume" slider next to the switch (BAML
+ * sldrMicMonitoring / "Mic Monitoring Volume"). It is not a DSP parameter:
+ * the panel drives the Windows endpoint monitor control
+ * (CSCTSetMasterVolumeForTheOutputVolumeOfAudioInputEndpoint). Only the 0 /
+ * 1.0 endpoints of the DSP loopback are proven, so the ALSA level scales the
+ * proven full-mix value linearly: 100% keeps 0 (the current behaviour),
+ * 0% sends 1.0 (off), and the switch still decides whether a value is sent.
+ *
+ * Keep both requests together: they are the two loopback paths of the same
+ * switch, and a half-applied pair is muted again on any error.
+ */
+#define ZXR_MONITOR_OFF	0x3f800000	/* FLOAT_ONE: loopback off */
+
+static u32 zxr_monitor_value(const struct creative_chip *chip)
+{
+	if (chip->zxr_monitor_level >= 100)
+		return 0;
+	return fx_f32(100 - chip->zxr_monitor_level, 100);
+}
+
+static int zxr_monitor_write(struct creative_chip *chip, bool active)
+{
+	u32 value = active ? zxr_monitor_value(chip) : ZXR_MONITOR_OFF;
+	int err;
+
+	err = zxr_scp(chip, 0x37, 0x08, value);
+	return err ?: zxr_scp(chip, 0x37, 0x10, value);
+}
+
+/* Under zxr_mutex. Direct Stereo bypasses the DSP, so it never monitors. */
+static int zxr_monitor_apply(struct creative_chip *chip, bool requested)
+{
+	bool active;
+	int err;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!READ_ONCE(chip->dsp_done))
+		return -EBUSY;
+	active = requested && chip->zxr_output != ZXR_DIRECT;
+	err = zxr_monitor_write(chip, active);
+	if (err) {
+		/* Do not leave one of the pair on after a failed set. */
+		zxr_monitor_write(chip, false);
+		chip->zxr_monitor_active = false;
+		return err;
+	}
+	chip->zxr_monitor_active = active;
+	return 0;
+}
+
+/*
+ * Push the requested switch state into the DSP, and keep the ALSA control
+ * honest if a transport error makes that impossible. Called after capture
+ * start/stop, output changes and resume: each may rebuild the mic or output
+ * route around the loopback words.
+ */
+static void zxr_monitor_sync(struct creative_chip *chip)
+{
+	int err;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!READ_ONCE(chip->dsp_done) ||
+	    (!chip->zxr_monitor && !chip->zxr_monitor_active))
+		return;
+	err = zxr_monitor_apply(chip, chip->zxr_monitor);
+	if (!err)
+		return;
+	dev_warn_ratelimited(chip->dev,
+			     "ZxR: mic monitor update failed (%d); switch off\n",
+			     err);
+	chip->zxr_monitor = false;
+	chip->zxr_monitor_active = false;
+	if (chip->zxr_monitor_ctl)
+		snd_ctl_notify(chip->card, SNDRV_CTL_EVENT_MASK_VALUE,
+			       &chip->zxr_monitor_ctl->id);
+}
+
+/* For the ZxR PCM close path, which does not hold zxr_mutex. */
+void creative_zxr_monitor_sync(struct creative_chip *chip)
+{
+	if (!ae9_is_zxr(chip))
+		return;
+	mutex_lock(&chip->zxr_mutex);
+	zxr_monitor_sync(chip);
+	mutex_unlock(&chip->zxr_mutex);
+}
+
 static int zxr_effect_scp(struct creative_chip *chip, u8 module, u8 request,
 			  u32 value)
 {
@@ -520,6 +807,62 @@ static int zxr_effect_scp(struct creative_chip *chip, u8 module, u8 request,
 	return err;
 }
 
+/*
+ * The Windows DSP-load function (ctHda.sys VA 0x12a8f .. 0x12b49) sends two
+ * defaults after the transfer: 0x96/0x3c = 0 (headroom) and
+ * 0x31/0x00 = 0x40000000 (What U Hear source 2.0). Linux's ZxR path sends
+ * neither at boot; 0x32/0x00 = 0x40000000 is already sent by
+ * zxr_route_init() and stays there. Only called through
+ * creative_zxr_winfw_abi().
+ */
+static int zxr_win_post_load_defaults(struct creative_chip *chip)
+{
+	int err;
+
+	dev_info(chip->dev,
+		 "ZxR winfw-abi: post-load defaults after handshake: 0x96/0x3c=0 (headroom), 0x31/0=0x40000000 (WUH source 2.0); 0x32/0 stays with route init\n");
+	err = zxr_effect_scp(chip, 0x96, 0x3c, 0);
+	if (err) {
+		dev_warn(chip->dev,
+			 "ZxR winfw-abi: 0x96/0x3c=0 (headroom) failed (%d)\n",
+			 err);
+		return err;
+	}
+	err = zxr_effect_scp(chip, 0x31, 0x00, 0x40000000);
+	if (err)
+		dev_warn(chip->dev,
+			 "ZxR winfw-abi: 0x31/0=0x40000000 (WUH source) failed (%d)\n",
+			 err);
+	return err;
+}
+
+/*
+ * The Windows ZxR user-mode never reads 0x96/0x3a back; the GET in
+ * creative_dsp_out_mute_get() is documented from the AE-9 driver. Under the
+ * Windows ABI the unmute is a write-only forced 0 (report stage 2) and is
+ * logged once so an A/B run shows the exact command.
+ */
+static int zxr_win_unmute(struct creative_chip *chip, const char *stage)
+{
+	int err = zxr_effect_scp(chip, 0x96, 0x3a, 0);
+
+	if (err) {
+		dev_warn(chip->dev,
+			 "ZxR winfw-abi: %s forced 0x96/0x3a=0 failed (%d)\n",
+			 stage, err);
+		return err;
+	}
+	if (!chip->zxr_winfw_unmute_logged) {
+		chip->zxr_winfw_unmute_logged = true;
+		dev_info(chip->dev,
+			 "ZxR winfw-abi: %s forced 0x96/0x3a=0 (no GET readback, logged once)\n",
+			 stage);
+	} else {
+		dev_dbg(chip->dev, "ZxR winfw-abi: %s 0x96/0x3a=0\n", stage);
+	}
+	return 0;
+}
+
 static int zxr_speaker_mute(struct creative_chip *chip, bool muted)
 {
 	u32 target = muted ? 0x3f800000 : 0;
@@ -527,6 +870,25 @@ static int zxr_speaker_mute(struct creative_chip *chip, bool muted)
 	int attempt, err;
 
 	lockdep_assert_held(&chip->zxr_mutex);
+	/*
+	 * Windows ZxR only writes 0x96/0x3a and never reads it, so skip the
+	 * AE-9-derived GET verification under the winfw ABI. The unmute is the
+	 * one-time forced write-only check; the mute is a plain write.
+	 */
+	if (creative_zxr_winfw_abi(chip) && !muted)
+		return zxr_win_unmute(chip, "output unmute");
+	if (creative_zxr_winfw_abi(chip)) {
+		err = zxr_effect_scp(chip, 0x96, 0x3a, target);
+		if (err)
+			dev_warn_ratelimited(chip->dev,
+					     "ZxR winfw-abi: output mute 0x96/0x3a=%#x failed (%d)\n",
+					     target, err);
+		else
+			dev_dbg(chip->dev,
+				"ZxR winfw-abi: output mute 0x96/0x3a=%#x (no GET readback)\n",
+				target);
+		return err;
+	}
 	/* Verify the DSP applied the requested state before changing the layout. */
 	for (attempt = 0; attempt < 3; attempt++) {
 		if (attempt)
@@ -804,6 +1166,86 @@ static int zxr_set_capture(struct creative_chip *chip, const u8 volume[2],
 	return err ?: zxr_scp(chip, 0x37, 0x03, right);
 }
 
+/*
+ * DBpro RCA line-in mute: pin 0x11's input enable.
+ *
+ * There is no usable capture gain on this path. ADC 0x08's input-amp
+ * register (caps 0x00031700: offset 0, 23 steps of 0.75 dB) reads back
+ * exactly what is written but is not in the RCA audio path: the captured
+ * level is bit-identical at every step. Pin 0x11 has no amp (caps 0x0)
+ * and the converter's only connection is [0x11], so there is no other
+ * gain element to program. The real control is the pin input enable:
+ * 0x24 = unmuted, 0x00 = muted. Exposing an inert volume slider would be
+ * misleading, so only "Rear RCA In Mute Switch" is exposed.
+ */
+static int zxr_line_in_set_pin(struct creative_chip *chip, bool enabled)
+{
+	u32 resp;
+
+	return creative_ae9_corb_send_verb_sync(chip,
+			creative_ae9_verb(ZXR_DBPRO_CAD, ZXR_LINE_IN_PIN,
+				AC_VERB_SET_PIN_WIDGET_CONTROL,
+				enabled ? ZXR_LINE_IN_PIN_ON : 0), &resp);
+}
+
+static int zxr_line_in_write(struct creative_chip *chip, bool enabled)
+{
+	int err = zxr_line_in_set_pin(chip, enabled);
+
+	if (err)
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: line-in mute %s failed (%d)\n",
+				     enabled ? "unmute" : "mute", err);
+	else
+		dev_info_ratelimited(chip->dev,
+			"ZxR line-in: pin 0x11 %s (%#x); no accessible gain\n",
+			enabled ? "unmuted" : "muted",
+			enabled ? ZXR_LINE_IN_PIN_ON : 0);
+	return err;
+}
+
+static int zxr_line_in_apply_locked(struct creative_chip *chip)
+{
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!(chip->codec_ok_mask & BIT(ZXR_DBPRO_CAD)))
+		return 0;
+	return zxr_line_in_write(chip, chip->zxr_line_in_enabled);
+}
+
+int creative_zxr_line_in_prepare(struct creative_chip *chip)
+{
+	int err;
+
+	mutex_lock(&chip->zxr_mutex);
+	err = zxr_line_in_apply_locked(chip);
+	chip->zxr_line_in_prepared = !err;
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
+}
+
+static void zxr_line_in_restore_locked(struct creative_chip *chip)
+{
+	int err = 0;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (chip->zxr_line_in_prepared &&
+	    (chip->codec_ok_mask & BIT(ZXR_DBPRO_CAD)) &&
+	    !creative_ae9_dead(chip))
+		err = zxr_line_in_write(chip, false);
+	if (err)
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: line-in mute restore failed (%d)\n",
+				     err);
+	chip->zxr_line_in_prepared = false;
+}
+
+void creative_zxr_line_in_restore(struct creative_chip *chip)
+{
+	mutex_lock(&chip->zxr_mutex);
+	zxr_line_in_restore_locked(chip);
+	mutex_unlock(&chip->zxr_mutex);
+}
+
 static int zxr_set_mic1_direct(struct creative_chip *chip)
 {
 	int err;
@@ -919,35 +1361,62 @@ static int zxr_setup_headphones(struct creative_chip *chip)
 {
 	bool was_valid = chip->zxr_hp_gain_valid;
 	bool was_high = chip->zxr_hp_high_gain;
-	int err;
+	/* Direct left the ACM relay, DAC2PORT and 600 Ohm exactly as they are. */
+	bool same_relay = chip->zxr_output == ZXR_DIRECT && chip->zxr_direct_hp;
+	int err = 0;
 
-	creative_ext_writew(chip, ZXR_GPIO_CTL, 0x002);
-	creative_ext_writew(chip, ZXR_GPIO_CTL, 0x103);
-	creative_ext_writew(chip, ZXR_GPIO_CTL, 0x105);
-	err = zxr_set_headphone_gain(chip, false);
-	zxr_headphone_gain_notify(chip, was_valid, was_high);
-	err = err ?: zxr_param(chip, 0x0d, 0x21); /* DAC2PORT: headphones */
+	if (!same_relay) {
+		/*
+		 * Windows HP relay: front off, surround on, HP amp on. The
+		 * 600 ohm load is a user property (06-gpio-relay.md 4.3), so
+		 * re-apply the request instead of forcing it low. Do it while
+		 * the ACM amp is still muted; on any failure mute the amp and
+		 * the pin rather than leaving an unknown load live.
+		 */
+		err = zxr_gpio_command(chip, 0x002);
+		err = err ?: zxr_gpio_command(chip, 0x103);
+		err = err ?: zxr_apply_headphone_load(chip);
+		err = err ?: zxr_gpio_command(chip, 0x105);
+		err = err ?: zxr_param(chip, 0x0d, 0x21); /* DAC2PORT: headphones */
+		if (err)
+			zxr_force_amps_off(chip);
+		zxr_headphone_gain_notify(chip, was_valid, was_high);
+	}
 	err = err ?: zxr_scp(chip, 0x8f, 0x01, 0); /* EQ bypass attenuation */
 	err = err ?: zxr_scp(chip, 0x96, 0x1f, 0); /* bypass speaker EQ */
 	err = err ?: zxr_set_volume(chip, chip->zxr_volume);
 	err = err ?: zxr_outfx_restore(chip, false);
 	err = err ?: zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, ZXR_HEADPHONE_PIN_ON);
-	return err ?: zxr_scp(chip, 0x96, 0x3a, 0); /* release DSP mute last */
+	if (err)
+		return err;
+	if (creative_zxr_winfw_abi(chip))
+		return zxr_win_unmute(chip, "headphone unmute");
+	return zxr_scp(chip, 0x96, 0x3a, 0); /* release DSP mute last */
 }
 
 static int zxr_select_rca(struct creative_chip *chip)
 {
-	bool was_valid = chip->zxr_hp_gain_valid;
-	bool was_high = chip->zxr_hp_high_gain;
 	int err;
 
-	/* Windows RCA stereo selection, with the other analog pins muted. */
-	err = zxr_gpio_command(chip, 0x102);
-	err = err ?: zxr_gpio_command(chip, 0x103);
-	err = err ?: zxr_gpio_command(chip, 0x005);
-	err = err ?: zxr_set_headphone_gain(chip, false);
-	zxr_headphone_gain_notify(chip, was_valid, was_high);
-	return err ?: zxr_param(chip, 0x0d, 0x24); /* DAC2PORT: speakers */
+	/*
+	 * Windows speaker order: mute the ACM HP amp first, set DAC2PORT,
+	 * then unmute the front RCA amp last (06-gpio-relay.md 4.2).
+	 *
+	 * Surround stays 0x103: the report's 0x003 speaker value is ambiguous
+	 * on a default ZxR because ctHda.inf sets HeadphoneAlwaysDual=1, which
+	 * may skip the mode-3 GPIO branch entirely (06-gpio-relay.md 4.1 and
+	 * 9.1). Do not change it without a Windows trace.
+	 *
+	 * Do not touch the 600 ohm relay: it is an independent user property
+	 * (06-gpio-relay.md 4.3) and must survive a Speakers selection.
+	 */
+	err = zxr_gpio_command(chip, 0x005);        /* HP amp off first */
+	err = err ?: zxr_param(chip, 0x0d, 0x24);   /* DAC2PORT: speakers */
+	err = err ?: zxr_gpio_command(chip, 0x103); /* surround on */
+	err = err ?: zxr_gpio_command(chip, 0x102); /* front on last */
+	if (err)
+		zxr_force_amps_off(chip);
+	return err;
 }
 
 static int zxr_enable_rca_pins(struct creative_chip *chip)
@@ -959,16 +1428,73 @@ static int zxr_enable_rca_pins(struct creative_chip *chip)
 	return err ?: zxr_set_output_pin(chip, ZXR_FRONT_PIN, AC_PINCTL_OUT_EN);
 }
 
-static int zxr_setup_speakers(struct creative_chip *chip)
+/*
+ * Experimental Direct-on-ACM-headphones selection. This mirrors the relay
+ * and DAC2PORT part of zxr_setup_headphones() but deliberately leaves the DSP
+ * muted: Direct bypasses the DSP, so only the converter's stream and the
+ * analog pin/relay may carry audio. The pin itself stays muted until the
+ * Direct route has been verified, then zxr_enable_acm_hp_pins() opens it.
+ */
+static int zxr_select_acm_hp(struct creative_chip *chip)
 {
+	bool was_valid = chip->zxr_hp_gain_valid;
+	bool was_high = chip->zxr_hp_high_gain;
 	int err;
 
-	err = zxr_select_rca(chip);
-	err = err ?: zxr_scp(chip, 0x96, 0x15, 0); /* no LFE redirection */
+	/*
+	 * Windows ZxR headphone relay: GPIO 2 low, 3 high, 5 high. Keep the
+	 * user's 600 ohm request (06-gpio-relay.md 4.3) and apply it while the
+	 * ACM amp is still muted; on failure mute the amp and the pin.
+	 */
+	err = zxr_gpio_command(chip, 0x002);
+	err = err ?: zxr_gpio_command(chip, 0x103);
+	err = err ?: zxr_apply_headphone_load(chip);
+	err = err ?: zxr_gpio_command(chip, 0x105);
+	err = err ?: zxr_param(chip, 0x0d, 0x21); /* DAC2PORT: headphones */
+	if (err)
+		zxr_force_amps_off(chip);
+	zxr_headphone_gain_notify(chip, was_valid, was_high);
+	return err;
+}
+
+static int zxr_enable_acm_hp_pins(struct creative_chip *chip)
+{
+	return zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, ZXR_HEADPHONE_PIN_ON);
+}
+
+/* Center/LFE and rear surround are only opened for layouts that use them;
+ * 2.0 keeps the previous front-RCA-only pin state. */
+static int zxr_enable_speaker_pins(struct creative_chip *chip)
+{
+	u8 cfg = chip->zxr_speaker_cfg;
+	int err;
+
+	err = zxr_enable_rca_pins(chip);
+	if (cfg == ZXR_SPK_2_0)
+		err = err ?: zxr_set_output_pin(chip, ZXR_CENTER_LFE_PIN, 0);
+	else
+		err = err ?: zxr_set_output_pin(chip, ZXR_CENTER_LFE_PIN,
+						AC_PINCTL_OUT_EN);
+	if (cfg < ZXR_SPK_4_0)
+		return err ?: zxr_set_output_pin(chip, ZXR_REAR_SURR_PIN, 0);
+	return err ?: zxr_set_output_pin(chip, ZXR_REAR_SURR_PIN,
+					 AC_PINCTL_OUT_EN);
+}
+
+static int zxr_setup_speakers(struct creative_chip *chip)
+{
+	/* Direct from the RCA side already has the speaker relay and DAC2PORT. */
+	bool same_relay = chip->zxr_output == ZXR_DIRECT && !chip->zxr_direct_hp;
+	int err = 0;
+
+	if (!same_relay)
+		err = zxr_select_rca(chip);
 	err = err ?: zxr_scp(chip, 0x96, 0x1f, 0); /* bypass speaker EQ */
 	err = err ?: zxr_set_volume(chip, chip->zxr_volume);
+	/* The outfx restore sends the speaker block too (levels, delays, bass
+	 * redirect, full range), still inside the output mute. */
 	err = err ?: zxr_outfx_restore(chip, true);
-	err = err ?: zxr_enable_rca_pins(chip);
+	err = err ?: zxr_enable_speaker_pins(chip);
 	return err ?: zxr_speaker_mute(chip, false);
 }
 
@@ -1122,41 +1648,25 @@ static int zxr_direct_clock(struct creative_chip *chip, bool high_rate)
 {
 	u8 target = high_rate ? ZXR_SRC_CLOCK_192 : ZXR_SRC_CLOCK_96;
 	unsigned int unsteady = 0;
-	bool reset;
 	u32 active;
-	int err, release;
+	int err;
 
+	/*
+	 * Clock/rate switch plus the external DAC's range select. The reset
+	 * pulse that an earlier revision sent here (pins 5/2/3 low, pin 0 low,
+	 * then pin 0 high) is not backed by any capture and drives GPIO pin 0
+	 * on a live card; the Windows INF's 192KSR_SelPin (GPIO 4) is part of
+	 * the rate switch, so drive it after the clock write.
+	 */
 	err = ae9_chipio_read_pair(chip, ZXR_RCA_SRC_CTL, &active, &unsteady);
 	if (err || active == U32_MAX)
 		return err ?: -EIO;
-	reset = active != target || chip->zxr_src_clock != target;
 	chip->zxr_src_clock = 0;
-	if (reset) {
-		/* Windows holds the DAC in reset across the 96/192 kHz change. */
-		err = zxr_gpio_command(chip, 0x005);
-		err = err ?: zxr_gpio_command(chip, 0x002);
-		err = err ?: zxr_gpio_command(chip, 0x003);
-		usleep_range(10000, 15000);
-		err = err ?: zxr_gpio_command(chip, 0x000);
-	}
-	err = err ?: zxr_rate(chip, ZXR_RCA_SRC_CP, high_rate ? ZXR_SR_192 : ZXR_SR_96);
+	err = zxr_rate(chip, ZXR_RCA_SRC_CP, high_rate ? ZXR_SR_192 : ZXR_SR_96);
 	err = err ?: zxr_param(chip, CONTROL_PARAM_STREAM_ID, ZXR_DIRECT_REF_STREAM);
 	err = err ?: zxr_param(chip, CONTROL_PARAM_STREAM_DEST_CONN, ZXR_RCA_SRC_CP);
-	if (reset) {
-		if (!high_rate)
-			err = err ?: zxr_gpio_command(chip, 0x004);
-		err = err ?: zxr_write_src_clock(chip, target);
-		if (high_rate)
-			err = err ?: zxr_gpio_command(chip, 0x104);
-		/* Release reset even after an uncertain command. */
-		usleep_range(10000, 11000);
-		release = zxr_gpio_command(chip, 0x100);
-		usleep_range(15000, 16000);
-		err = err ?: release;
-		err = err ?: zxr_gpio_command(chip, 0x005);
-		err = err ?: zxr_gpio_command(chip, 0x102);
-		err = err ?: zxr_gpio_command(chip, 0x103);
-	}
+	err = err ?: zxr_write_src_clock(chip, target);
+	err = err ?: zxr_gpio_command(chip, high_rate ? 0x104 : 0x004);
 	if (!err)
 		chip->zxr_src_clock = target;
 	return err;
@@ -1306,8 +1816,8 @@ static int zxr_route_init(struct creative_chip *chip, int *clock_err)
 	err = err ?: zxr_scp(chip, 0x32, 0, 0x40000000);
 	err = err ?: zxr_scp(chip, 0x80, 4, 0);
 	/* Disable the two internal mic-to-output loopback paths. */
-	err = err ?: zxr_scp(chip, 0x37, 0x08, 0x3f800000);
-	err = err ?: zxr_scp(chip, 0x37, 0x10, 0x3f800000);
+	err = err ?: zxr_monitor_write(chip, false);
+	chip->zxr_monitor_active = false;
 	if (!err && !chip->zxr_mic_needs_setup) {
 		err = zxr_setup_mic(chip);
 		if (!err)

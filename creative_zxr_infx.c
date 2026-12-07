@@ -11,6 +11,19 @@
 #define ZXR_CV_MORPH		0x0a
 #define ZXR_CV_SVM		0x2c
 #define ZXR_CV_SVM_LEVEL	0x2d
+#define ZXR_CV_MICEQ		0x13
+#define ZXR_CV_MICEQ_BAND0	0x14
+#define ZXR_MICEQ_BANDS		8
+/*
+ * The Windows DSP command map proves the Mic EQ gain group is a float in
+ * dB with 0.1 dB panel resolution (13-dsp-command-map.md 3.1), but the
+ * slider limits come from the driver's runtime GetParamInfo and are not
+ * in the static files. The recovered Windows preset curves span -5..+12 dB,
+ * so expose +/-12 dB in 0.1 dB steps, the same convention as the proven
+ * Graphic EQ control. Flat is 0 and the equalizer starts off.
+ */
+#define ZXR_MICEQ_GAIN_MIN	(-120)	/* tenths of a dB */
+#define ZXR_MICEQ_GAIN_MAX	120
 
 static const struct zxr_infx_state zxr_infx_defaults = {
 	.value = {
@@ -25,13 +38,13 @@ static int zxr_voice_switch(struct creative_chip *chip, u8 request, bool on)
 	return zxr_effect_scp(chip, ZXR_CV_MODULE, request, on ? 0x3f800000 : 0);
 }
 
-static bool zxr_voice_changed(const u8 *old, const u8 *next,
+static bool zxr_voice_changed(const s16 *old, const s16 *next,
 			      enum zxr_infx_control id)
 {
 	return !old || old[id] != next[id];
 }
 
-static bool zxr_voice_param_changed(const u8 *old, const u8 *next,
+static bool zxr_voice_param_changed(const s16 *old, const s16 *next,
 				    enum zxr_infx_control sw,
 				    enum zxr_infx_control param)
 {
@@ -39,8 +52,8 @@ static bool zxr_voice_param_changed(const u8 *old, const u8 *next,
 			    zxr_voice_changed(old, next, param));
 }
 
-static int zxr_voice_morph(struct creative_chip *chip, const u8 *next,
-			   const u8 *old)
+static int zxr_voice_morph(struct creative_chip *chip, const s16 *next,
+			   const s16 *old)
 {
 	const struct creative_ae9_voicefx_preset *presets;
 	unsigned int count, i, preset = next[ZXR_INFX_MORPH_PRESET];
@@ -65,8 +78,44 @@ static int zxr_voice_morph(struct creative_chip *chip, const u8 *next,
 	return err ?: zxr_voice_switch(chip, ZXR_CV_MORPH, true);
 }
 
-static int zxr_program_voice(struct creative_chip *chip, const u8 *next,
-			     const u8 *old)
+/*
+ * Mic EQ, module 0x95: the enable word at request 0x13 and the eight band
+ * gains at 0x14..0x1b, each an IEEE-754 float in dB. The map recovered the
+ * whole group (table + feature definition + AE-9 code); the centre
+ * frequency (0x1c..0x23) and width (0x24..0x2b) groups are only [D] and
+ * have no documented range, so this driver leaves them at the firmware
+ * defaults Windows' own boot relies on and does not write them.
+ *
+ * Bands go before the enable so the first processed frame does not use
+ * stale gains. A single band change is sent on its own; enabling sends all
+ * eight, matching the Windows preset-apply path.
+ */
+static int zxr_miceq_apply(struct creative_chip *chip, const s16 *next,
+			   const s16 *old)
+{
+	bool enable = zxr_voice_changed(old, next, ZXR_INFX_MICEQ);
+	unsigned int i;
+	int err = 0;
+
+	if (!next[ZXR_INFX_MICEQ])
+		return enable ? zxr_voice_switch(chip, ZXR_CV_MICEQ, false) : 0;
+
+	for (i = 0; i < ZXR_MICEQ_BANDS; i++) {
+		enum zxr_infx_control id = ZXR_INFX_MICEQ_BAND0 + i;
+
+		if (!enable && !zxr_voice_changed(old, next, id))
+			continue;
+		err = err ?: zxr_effect_scp(chip, ZXR_CV_MODULE,
+					    ZXR_CV_MICEQ_BAND0 + i,
+					    fx_f32(next[id], 10));
+	}
+	if (!err && enable)
+		err = zxr_voice_switch(chip, ZXR_CV_MICEQ, true);
+	return err;
+}
+
+static int zxr_program_voice(struct creative_chip *chip, const s16 *next,
+			     const s16 *old)
 {
 	int err;
 
@@ -94,20 +143,21 @@ static int zxr_program_voice(struct creative_chip *chip, const u8 *next,
 					   ae9_int_f32(next[ZXR_INFX_FOCUS_WIDTH]));
 	if (zxr_voice_changed(old, next, ZXR_INFX_FOCUS))
 		err = err ?: zxr_voice_switch(chip, ZXR_CV_FOCUS, next[ZXR_INFX_FOCUS]);
+	err = err ?: zxr_miceq_apply(chip, next, old);
 	return err;
 }
 
-static bool zxr_infx_reroute(const u8 *old, const u8 *next)
+static bool zxr_infx_reroute(const s16 *old, const s16 *next)
 {
 	return zxr_voice_changed(old, next, ZXR_INFX_MASTER) ||
 	       zxr_voice_changed(old, next, ZXR_INFX_FOCUS);
 }
 
 /* Called with zxr_mutex held, after the mic power and binding checks. */
-static int zxr_switch_infx(struct creative_chip *chip, const u8 *next,
-			   const u8 *old, u8 binding)
+static int zxr_switch_infx(struct creative_chip *chip, const s16 *next,
+			   const s16 *old, u8 binding)
 {
-	static const u8 off[ZXR_INFX_COUNT];
+	static const s16 off[ZXR_INFX_COUNT];
 	int err;
 
 	if (!zxr_infx_reroute(old, next))
@@ -132,7 +182,7 @@ static int zxr_apply_infx(struct creative_chip *chip,
 			  const struct zxr_infx_state *requested, u8 binding)
 {
 	struct zxr_infx_state next = *requested, previous = { };
-	const u8 *old = NULL;
+	const s16 *old = NULL;
 	bool reroute;
 	int err, restore;
 
@@ -142,6 +192,8 @@ static int zxr_apply_infx(struct creative_chip *chip,
 		next.value[ZXR_INFX_AEC] = 0;
 		next.value[ZXR_INFX_SVM] = 0;
 		next.value[ZXR_INFX_FOCUS] = 0;
+		/* The VIP voice processor, Mic EQ included, is bypassed. */
+		next.value[ZXR_INFX_MICEQ] = 0;
 		/* Windows can route Voice Morph with Voice Clarity off. */
 		next.value[ZXR_INFX_MASTER] = next.value[ZXR_INFX_MORPH];
 	}
@@ -174,11 +226,13 @@ static int zxr_apply_infx(struct creative_chip *chip,
 		dev_info(chip->dev, "ZxR: Noise Reduction %s (level %u%%)\n",
 			 next.value[ZXR_INFX_NR] ? "enabled" : "disabled",
 			 next.value[ZXR_INFX_NR_LEVEL]);
+	if (zxr_voice_changed(old, next.value, ZXR_INFX_MICEQ))
+		dev_info(chip->dev, "ZxR: Mic EQ %s\n",
+			 next.value[ZXR_INFX_MICEQ] ? "enabled" : "disabled");
 	return 0;
 }
 
-static void zxr_infx_range(enum zxr_infx_control id, unsigned int *min,
-			   unsigned int *max)
+static void zxr_infx_range(enum zxr_infx_control id, int *min, int *max)
 {
 	*min = 0;
 	switch (id) {
@@ -190,10 +244,17 @@ static void zxr_infx_range(enum zxr_infx_control id, unsigned int *min,
 		*min = 20;
 		*max = 180;
 		break;
-	case ZXR_INFX_MORPH_PRESET:
-		creative_ae9_voicefx_presets(max);
-		*max -= 1;
+	case ZXR_INFX_MICEQ_BAND0 ... ZXR_INFX_MICEQ_BAND7:
+		*min = ZXR_MICEQ_GAIN_MIN;
+		*max = ZXR_MICEQ_GAIN_MAX;
 		break;
+	case ZXR_INFX_MORPH_PRESET: {
+		unsigned int count;
+
+		creative_ae9_voicefx_presets(&count);
+		*max = count - 1;
+		break;
+	}
 	default:
 		*max = 1;
 		break;
@@ -203,7 +264,8 @@ static void zxr_infx_range(enum zxr_infx_control id, unsigned int *min,
 static int zxr_infx_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *info)
 {
 	const struct creative_ae9_voicefx_preset *presets;
-	unsigned int min, max, count, item;
+	unsigned int count, item;
+	int min, max;
 
 	if (kc->private_value == ZXR_INFX_MORPH_PRESET) {
 		presets = creative_ae9_voicefx_presets(&count);
@@ -230,7 +292,7 @@ static int zxr_infx_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *val)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 	enum zxr_infx_control id = kc->private_value;
-	u8 value;
+	s16 value;
 
 	mutex_lock(&chip->zxr_mutex);
 	value = chip->zxr_infx_requested.value[id];
@@ -247,7 +309,7 @@ static int zxr_infx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *val)
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 	enum zxr_infx_control id = kc->private_value;
 	struct zxr_infx_state requested;
-	unsigned int min, max;
+	int min, max;
 	u32 binding;
 	long value;
 	bool changed;
@@ -286,6 +348,8 @@ static int zxr_infx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *val)
 		err = zxr_apply_infx(chip, &requested, binding);
 		if (err)
 			goto out;
+		/* InFX reroutes the mic: keep the hardware monitor in step. */
+		zxr_monitor_sync(chip);
 	}
 	chip->zxr_infx_requested = requested;
 	err = changed;
@@ -305,6 +369,22 @@ out:
 	.put = zxr_infx_put,			\
 }
 
+/* Mic EQ gains are tenths of a dB, so show the decoder the same scale. */
+static const DECLARE_TLV_DB_SCALE(zxr_miceq_tlv, ZXR_MICEQ_GAIN_MIN * 10,
+				  10, 0);
+
+#define ZXR_INFX_DB_CTL(_name, _id) {		\
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,	\
+	.name = (_name),			\
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | \
+		  SNDRV_CTL_ELEM_ACCESS_TLV_READ, \
+	.tlv.p = zxr_miceq_tlv,			\
+	.private_value = (_id),			\
+	.info = zxr_infx_info,			\
+	.get = zxr_infx_get,			\
+	.put = zxr_infx_put,			\
+}
+
 static const struct snd_kcontrol_new zxr_infx_controls[] = {
 	ZXR_INFX_CTL("Enable InFX Capture Switch", ZXR_INFX_MASTER),
 	ZXR_INFX_CTL("Noise Reduction Capture Switch", ZXR_INFX_NR),
@@ -317,6 +397,24 @@ static const struct snd_kcontrol_new zxr_infx_controls[] = {
 	ZXR_INFX_CTL("Voice Morphing Capture Switch", ZXR_INFX_MORPH),
 	/* A distinct mixer name keeps alsamixer from merging it with the switch. */
 	ZXR_INFX_CTL("Voice Morphing Preset Capture Enum", ZXR_INFX_MORPH_PRESET),
+	/*
+	 * Mic EQ, from the recovered Windows command map: enable 0x95/0x13,
+	 * band gains 0x95/0x14..0x1b. The centre frequency and width groups
+	 * (0x95/0x1c..0x2b) are only deduced and undocumented in range, so
+	 * they are deliberately not exposed; the firmware/Windows boot
+	 * defaults stay in place.
+	 */
+	ZXR_INFX_CTL("Mic EQ Capture Switch", ZXR_INFX_MICEQ),
+	ZXR_INFX_DB_CTL("Mic EQ Band 0 Capture Volume", ZXR_INFX_MICEQ_BAND0),
+	ZXR_INFX_DB_CTL("Mic EQ Band 1 Capture Volume", ZXR_INFX_MICEQ_BAND1),
+	ZXR_INFX_DB_CTL("Mic EQ Band 2 Capture Volume", ZXR_INFX_MICEQ_BAND2),
+	ZXR_INFX_DB_CTL("Mic EQ Band 3 Capture Volume", ZXR_INFX_MICEQ_BAND3),
+	ZXR_INFX_DB_CTL("Mic EQ Band 4 Capture Volume", ZXR_INFX_MICEQ_BAND4),
+	ZXR_INFX_DB_CTL("Mic EQ Band 5 Capture Volume", ZXR_INFX_MICEQ_BAND5),
+	ZXR_INFX_DB_CTL("Mic EQ Band 6 Capture Volume", ZXR_INFX_MICEQ_BAND6),
+	ZXR_INFX_DB_CTL("Mic EQ Band 7 Capture Volume", ZXR_INFX_MICEQ_BAND7),
 };
 
+#undef ZXR_INFX_DB_CTL
 #undef ZXR_INFX_CTL
+
