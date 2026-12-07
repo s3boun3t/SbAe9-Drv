@@ -816,15 +816,20 @@ static int spdif_out_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 0;
 }
 
+/* Implemented in creative_zxr_pcm.c. */
+static void zxr_optical_error_locked(struct creative_chip *chip, int err);
+
 static int ae9_spdif_switch_put(struct creative_chip *chip, bool on,
 				bool *setting, bool *default_setting)
 {
-	bool previous;
+	bool zxr = ae9_is_zxr(chip), previous;
 	int err = 0;
 
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
 
+	if (zxr)
+		mutex_lock(&chip->zxr_mutex);
 	mutex_lock(&chip->spdif_mutex);
 	previous = *setting;
 	if (on == previous)
@@ -832,23 +837,23 @@ static int ae9_spdif_switch_put(struct creative_chip *chip, bool on,
 
 	WRITE_ONCE(*setting, on);
 	/* On ZxR, a preference can be set before the DBpro is awake. */
-	if (!ae9_is_zxr(chip) || READ_ONCE(chip->zxr_optical_ready))
+	if (!zxr || READ_ONCE(chip->zxr_optical_ready))
 		err = ae9_spdif_out_apply_locked(chip);
 	if (err) {
 		int recovery;
 
 		WRITE_ONCE(*setting, previous);
 		recovery = ae9_spdif_out_apply_locked(chip);
-		if (recovery)
-			dev_warn_ratelimited(chip->dev,
-					     "optical switch recovery failed (%d)\n",
-					     recovery);
+		if (zxr && recovery)
+			zxr_optical_error_locked(chip, recovery);
 	} else {
 		WRITE_ONCE(*default_setting, on);
 		err = 1;
 	}
 out:
 	mutex_unlock(&chip->spdif_mutex);
+	if (zxr)
+		mutex_unlock(&chip->zxr_mutex);
 	return err;
 }
 
@@ -3370,15 +3375,20 @@ static int creative_ae9_xcap_hw_free(struct snd_pcm_substream *substream)
 	mutex_lock(&chip->zxr_mutex);
 	zxr_dbpro_set_prepared(chip, i, false);
 	err = zxr_dbpro_free_dma(chip, substream, i);
-	if (!err && !zxr_card_ready(chip) && chip->corb_buf &&
+	/* Remove frees ALSA before powering down the codec. The CORB can
+	 * still detach the stream during this part of removal.
+	 */
+	if (!err && !creative_ae9_dead(chip) &&
+	    !pci_dev_is_disconnected(chip->pci) && !READ_ONCE(chip->suspended) &&
+	    READ_ONCE(chip->dsp_done) && chip->corb_buf &&
 	    !READ_ONCE(chip->zxr_dbpro_unresponsive) &&
 	    (READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD))) {
 		err = ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);
 		err = err ?: ae9_xcap_verb(chip, x, x->in_pin,
 					   AC_VERB_SET_PIN_WIDGET_CONTROL, 0, NULL);
+		if (!err && i == ZXR_XCAP_LINE_IN)
+			chip->zxr_line_in_prepared = false;
 	}
-	if (i == ZXR_XCAP_LINE_IN)
-		chip->zxr_line_in_prepared = false;
 	free_err = snd_pcm_lib_free_pages(substream);
 	mutex_unlock(&chip->zxr_mutex);
 	return err ?: free_err;

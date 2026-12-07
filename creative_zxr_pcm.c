@@ -82,7 +82,6 @@ static const struct snd_pcm_hardware zxr_pcm_hardware = {
 
 static bool zxr_optical_available(struct creative_chip *chip);
 static int zxr_optical_setup(struct creative_chip *chip);
-static void zxr_optical_error_locked(struct creative_chip *chip, int err);
 
 static enum zxr_pcm_path zxr_pcm_path(struct snd_pcm_substream *substream)
 {

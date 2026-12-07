@@ -11,6 +11,7 @@ each converter in the ZxR Windows traces.
 | Microphone | 16, 44.1, 48, 88.2, 96 | `S16_LE` or 24 valid bits in `S32_LE` |
 | What U Hear (device 2) | 48 | 24 valid bits in `S32_LE` |
 | DBpro optical playback (device 4) | 44.1, 48, 88.2, 96 | `S16_LE` or 24 valid bits in `S32_LE` |
+| DBpro optical capture (device 3) and rear RCA capture (device 6) | 44.1, 48, 88.2, 96 | 24 valid bits in `S32_LE` |
 
 Playback and capture negotiate independently. For 24-bit audio the
 sample occupies the high 24 bits of a 32-bit word. PipeWire can resample
@@ -129,6 +130,13 @@ optical path when a stream is prepared. Setup preserves the requested
 **Analog Stereo Duplex + Optical Out** in the desktop sound settings
 to expose the **Optical Out** sink alongside the analog output.
 The profile with microphone only is also available if PCM 2 is absent.
+
+The DBpro capture PCMs require the daughterboard to be detected at probe
+and the corresponding HDA input descriptor to be available. The supplied
+desktop profiles do not expose these inputs. Open PCM 3 or PCM 6 directly
+through ALSA. If the codec no longer responds, capture prepare can fail
+while the main codec remains accessible. With no signal on a responsive
+optical input, capture supplies silence until a signal is detected.
 
 The receiver sets the listening level. The optical PCM sends stereo
 audio directly and supports Dolby Digital (AC-3) and DTS passthrough.
