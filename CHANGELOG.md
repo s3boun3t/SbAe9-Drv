@@ -5,6 +5,18 @@ tested on two cards (IDT bridge `10e3:8111`; ASMedia bridge `1b21:1080` since 0.
 Since 0.13.0 also the Sound Blaster AE-7, experimental and opt-in (tested on
 three cards: two with an ASMedia bridge, one with a Tsi381).
 
+## ZxR integration (experimental, opt-in)
+
+- Added Sound Blaster ZxR support based on DarkNikGr's implementation
+  and s3boun3t's ACM capture and recovery fixes.
+- Use the ZxR playback descriptor capacity for both DMA allocation and
+  preparation. Retain firmware DMA buffers until a confirmed controller
+  reset or PCI disconnection if a transfer cannot be stopped.
+- Restrict the ZxR debug command to approved reads and guard register
+  access during suspension and removal.
+- Package the ZxR desktop profiles and short labels, add analog 5.1,
+  and support compressed dependencies in the initramfs-tools addon.
+
 ## 0.14.1 (2026-12-09)
 Fixes for the AE-9's RCA out and Direct Mode, a sturdier driver when the card
 doesn't answer, and new AE-7 features. Items marked **(untested, feedback

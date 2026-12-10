@@ -47,6 +47,11 @@ install -Dm644 "$SRC/config/creative-ae9.conf" "$R/usr/share/alsa-card-profile/m
 # this driver runs; the opt-in pair inactive until ae9-ae7-enable
 install -Dm644 "$SRC/config/89-ae7-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae7-pipewire.rules"
 install -Dm644 "$SRC/config/creative-ae7.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf"
+install -Dm644 "$SRC/config/89-zxr-pipewire.rules" "$R/usr/lib/udev/rules.d/89-zxr-pipewire.rules"
+install -Dm644 "$SRC/config/creative-zxr.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf"
+install -d "$R/usr/share/alsa-card-profile/mixer/paths"
+install -m 644 "$SRC"/config/creative-zxr-{output,direct}.conf "$R/usr/share/alsa-card-profile/mixer/paths/"
+install -Dm644 "$SRC/config/61-zxr-names.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf"
 install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$R/usr/share/creative-ae9/ae7/00-ae7-override.rules"
 install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$R/usr/share/creative-ae9/ae7/ae7-override.conf"
 install -Dm644 "$SRC/config/50-ae9-safe-volume.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf"
@@ -62,6 +67,8 @@ install -Dm755 "$SRC/scripts/ae9-optical-passthrough" "$R/usr/bin/ae9-optical-pa
 install -Dm755 "$SRC/scripts/ae9-reload.sh" "$R/usr/bin/ae9-reload"
 install -Dm755 "$SRC/scripts/ae9-hp-profile" "$R/usr/bin/ae9-hp-profile"
 install -Dm755 "$SRC/scripts/ae9-ae7-enable" "$R/usr/bin/ae9-ae7-enable"
+install -d "$R/usr/share/creative-ae9/zxr"
+install -m 755 "$SRC"/scripts/zxr-{initramfs-addon,early-probe}.sh "$R/usr/share/creative-ae9/zxr/"
 install -d "$R/usr/share/creative-ae9/examples"
 install -m 644 "$SRC"/extract_firmware.py "$SRC"/extract_overlay.py "$SRC"/extract_hpeq.py "$R/usr/share/creative-ae9/"
 for f in ae9-options.conf 60-ae9-headroom.conf 61-ae9-names.conf ae9-optical-in.conf ae9-what-u-hear.conf ae9-rear-rca-in.conf ae9-clean-mic.conf; do

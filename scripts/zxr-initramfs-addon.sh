@@ -28,9 +28,13 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/base"
 TMPDIR="$scratch" unmkinitramfs "$base" "$scratch/base"
-order="$scratch/base/main/scripts/init-top/ORDER"
+root="$scratch/base"
+if [[ -f $root/main/scripts/init-top/ORDER ]]; then
+	root="$root/main"
+fi
+order="$root/scripts/init-top/ORDER"
 grep -q '^/scripts/init-top/udev ' "$order"
-[[ $(readlink "$scratch/base/main/lib") == usr/lib ]]
+[[ $(readlink "$root/lib") == usr/lib ]]
 
 overlay="$scratch/overlay"
 install -d -m 0755 "$overlay/zxr-acm" "$overlay/scripts/init-top" \
@@ -68,8 +72,19 @@ install -m 0644 "$firmware" "$overlay/usr/lib/firmware/ctefx.bin"
 
 for name in soundcore snd snd-timer snd-pcm snd-hda-core; do
 	file=$(modinfo -k "$kernel" -F filename "$name")
-	[[ $file == /lib/modules/"$kernel"/kernel/*/"$name.ko" ]]
-	install -m 0644 "$file" "$modules/$name.ko"
+	target="$modules/$name.ko"
+	if [[ $file != /lib/modules/"$kernel"/kernel/* ]]; then
+		echo "Unexpected module path for $name: $file" >&2
+		exit 1
+	fi
+	case $file in
+		*/"$name.ko") install -m 0644 "$file" "$target" ;;
+		*/"$name.ko.zst") zstd -dc -- "$file" > "$target" ;;
+		*/"$name.ko.xz") xz -dc -- "$file" > "$target" ;;
+		*/"$name.ko.gz") gzip -dc -- "$file" > "$target" ;;
+		*) echo "Unsupported module format for $name: $file" >&2; exit 1 ;;
+	esac
+	[[ $(modinfo -F vermagic "$target") == "$kernel "* ]]
 done
 for metadata in modules.order modules.builtin modules.builtin.modinfo; do
 	touch "$modules/$metadata"

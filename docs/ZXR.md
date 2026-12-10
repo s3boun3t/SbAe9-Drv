@@ -9,23 +9,29 @@ The ZxR adds no PCI module alias. The AE-7 still uses its own `ae7=` option.
 
 ## Source build and boot
 
-Use the source DKMS installer to build this branch. For the default Linux
-firmware path, the ZxR uses `ctefx.bin` from the distribution's
-`linux-firmware` package. For initramfs-tools systems with modular HDA and
-uncompressed audio dependencies, `scripts/zxr-initramfs-addon.sh` can
-package the built `.ko` and the firmware alongside the existing boot image.
+Use the source DKMS installer or a DKMS package built from this branch.
+For the default Linux firmware path, the ZxR uses `ctefx.bin` from the
+distribution's `linux-firmware` package. For initramfs-tools systems with
+modular HDA, `scripts/zxr-initramfs-addon.sh` can package the built `.ko`
+and the firmware alongside the existing boot image. The Debian package
+ships the script and its early-probe companion in
+`/usr/share/creative-ae9/zxr/`. If the kernel ships compressed audio
+dependencies, the builder uses the matching `zstd`, `xz` or `gzip` tool
+and puts uncompressed copies in the addon.
 Pass the target kernel release, the base initrd, the built module,
 `/lib/firmware/ctefx.bin`, and an output path to the script. Load the
 resulting addon after the base initrd and set `zxr_acm=<PCI address>` on
 the experimental boot entry. The early probe uses that address for
 `zxr=` and passes through `zxr_d0_wait=0` or `zxr_d0_wait=1` when supplied.
 
-For a source installation using PipeWire, the optional
-`config/89-zxr-pipewire.rules` selects `config/creative-zxr.conf` when the
-ZxR is bound to this driver. Install the rule under the distribution's
-udev rules directory, the profile under the ALSA card profile
-`mixer/profile-sets` directory and the two `creative-zxr-*.conf` paths
-under `mixer/paths`. The ALSA PCMs are also accessible directly.
+The packages install the ZxR PipeWire profile and short labels. For a
+source installation, `config/89-zxr-pipewire.rules` selects
+`config/creative-zxr.conf` when the ZxR is bound to this driver. Install
+the rule under the distribution's udev rules directory, the profile
+under the ALSA card profile `mixer/profile-sets` directory and the two
+`creative-zxr-*.conf` paths under `mixer/paths`. With WirePlumber 0.5 or
+later, install `config/61-zxr-names.conf` under `wireplumber.conf.d`.
+Use the analog 5.1 profile with the speaker route in DSP mode.
 
 ## Hardware validation
 
