@@ -90,7 +90,8 @@ static bool ae9_ring_wait_stopped(struct creative_chip *chip)
 
 int creative_ae9_corb_init(struct creative_chip *chip)
 {
-	bool order = ring_order < 0 ? chip->asmedia : !!ring_order;
+	bool order = ae9_is_zxr(chip) ||
+		     (ring_order < 0 ? chip->asmedia : !!ring_order);
 	u32 corb_addr_low, corb_addr_high;
 	u32 rirb_addr_low, rirb_addr_high;
 	u32 ctl;
@@ -214,9 +215,11 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	 * probe's bring-up, whose commands poll): the card's INTx line may be
 	 * shared, and nobody would answer it. creative_ae9_probe() sets it.
 	 */
-	creative_hda_writel(chip, AZX_REG_INTCTL, 0x40000000);
-	if (chip->irq_on)
-		creative_hda_writel(chip, AZX_REG_INTCTL, 0xc0000000);
+	if (!ae9_is_zxr(chip)) {
+		creative_hda_writel(chip, AZX_REG_INTCTL, 0x40000000);
+		if (chip->irq_on)
+			creative_hda_writel(chip, AZX_REG_INTCTL, 0xc0000000);
+	}
 
 	/* Step 5: RINTCNT (0x5a) = 0xc0: response interrupt every 192
 	 * responses (CtxHda.sys tables and the live MMIO dump both use 0xc0).
@@ -983,7 +986,8 @@ static int ae9_corb_ring_reset(struct creative_chip *chip)
 	return 0;
 }
 
-static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *resp)
+static int ae9_corb_send_one(struct creative_chip *chip, u32 verb, u32 *resp,
+			     bool *probe_primary)
 {
 	u16 wp_start;
 	u16 wp;
@@ -1135,7 +1139,18 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 		chip->dma_dumped = true;
 		creative_ae9_dma_dump(chip, "first command timeout");
 	}
-	ae9_corb_hung_check(chip, verb);
+
+	/* When the DBpro times out, check the main codec after recovery.
+	 * An unreadable ring still uses the controller-wide failure path.
+	 */
+	if (probe_primary && chip->dsp_done && !chip->unloading &&
+	    ae9_is_zxr(chip) && (verb >> 28) == ZXR_DBPRO_CAD &&
+	    readw(chip->hda_regs + AZX_REG_RIRBWP) != U16_MAX) {
+		creative_zxr_dbpro_invalidate(chip, true);
+	} else {
+		probe_primary = NULL;
+		ae9_corb_hung_check(chip, verb);
+	}
 
 	/*
 	 * Recover the command ring after a timeout, the HD-Audio spec way.
@@ -1164,6 +1179,9 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 			mutex_unlock(&chip->corb_mutex);
 			return -ENODEV;
 		}
+
+		if (probe_primary)
+			*probe_primary = true;
 
 		/* skip responses that may still arrive for the dropped verb,
 		 * but count the DSP reply announcements among them: skipping
@@ -1204,4 +1222,22 @@ got_response:
 
 	mutex_unlock(&chip->corb_mutex);
 	return 0;
+}
+
+static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *resp)
+{
+	bool probe_primary = false;
+	int err;
+
+	err = ae9_corb_send_one(chip, verb, resp, &probe_primary);
+	if (probe_primary) {
+		u32 probe = creative_ae9_verb(ZXR_MAIN_CAD, 0,
+					    AC_VERB_PARAMETERS, AC_PAR_VENDOR_ID);
+
+		/* A single ordinary command after ring recovery, outside the
+		 * mutex. Its timeout counts toward the normal hang threshold.
+		 */
+		ae9_corb_send_one(chip, probe, NULL, NULL);
+	}
+	return err;
 }

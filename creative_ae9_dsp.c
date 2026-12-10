@@ -21,6 +21,7 @@
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/slab.h>
@@ -2548,6 +2549,8 @@ static int dsp_kick(struct creative_chip *chip)
 {
 	unsigned int reg, halt_state;
 
+	if (ae9_is_zxr(chip))
+		return 0;
 	if (!chip->hs_done || !chip->hs_ok)
 		return dsp_set_run_state(chip);
 	if (chip->dsp_halted)
@@ -2614,6 +2617,11 @@ static void dspload_post_setup(struct creative_chip *chip)
 /* ------------------------------------------------------------------ */
 /* stream descriptor 5 / tag 7, or Windows' descriptor 4 / tag 1 */
 #define DSPLOAD_STREAM_BASE	0x100	/* Windows: descriptor 4, as for playback */
+static unsigned int dspload_stream_base(const struct creative_chip *chip)
+{
+	return ae9_is_zxr(chip) ? chip->playback_stream_base : DSPLOAD_STREAM_BASE;
+}
+
 #define DSPLOAD_STREAM_TAG	1
 #define DSPLOAD_BUF_SIZE	(256 * 1024)
 
@@ -2634,12 +2642,12 @@ struct ae9_dma_engine {
 static int dma_program(struct ae9_dma_engine *dma)
 {
 	struct creative_chip *chip = dma->chip;
-	void __iomem *sd = chip->hda_regs + DSPLOAD_STREAM_BASE;
+	void __iomem *sd = chip->hda_regs + dspload_stream_base(chip);
 	u32 ctl;
 	int err;
 
 	ctl = readl(sd + AZX_REG_SD_CTL) & ~SD_CTL_DMA_START;
-	err = creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE,
+	err = creative_ae9_sd_reset(chip, dspload_stream_base(chip),
 				    (ctl | SD_CTL_STREAM_RESET) & SD_CTL_WMASK,
 				    (ctl & ~SD_CTL_STREAM_RESET) & SD_CTL_WMASK, 50, 50,
 				    "firmware chunk");
@@ -2696,9 +2704,9 @@ static int dma_prepare(struct ae9_dma_engine *dma)
 
 	/* reset stream descriptor; not confirmed (logged): no download on
 	 * it, the buffers go (they were never programmed into it) */
-	ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL) & SD_CTL_WMASK;
+	ctl = readl(chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CTL) & SD_CTL_WMASK;
 	ctl &= ~SD_CTL_DMA_START;
-	err = creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE, ctl | SD_CTL_STREAM_RESET,
+	err = creative_ae9_sd_reset(chip, dspload_stream_base(chip), ctl | SD_CTL_STREAM_RESET,
 				    ctl & ~SD_CTL_STREAM_RESET, 50, 50, "firmware download");
 	if (err) {
 		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES), dma->bdl,
@@ -2711,39 +2719,63 @@ static int dma_prepare(struct ae9_dma_engine *dma)
 
 	/* program descriptor: tag, CBL, LVI, format (16-bit!), BDL ptr */
 	writel((dma->stream_tag & 0xf) << 20,
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
+	       chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CTL);
 	writel(dma->buf_size,
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CBL);
-	writew(63, chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_LVI);
+	       chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CBL);
+	writew(63, chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_LVI);
 	writew(dma->hda_format,
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_FORMAT);
+	       chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_FORMAT);
 	writel(lower_32_bits(dma->bdl_dma),
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_BDLPL);
+	       chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_BDLPL);
 	writel(upper_32_bits(dma->bdl_dma),
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_BDLPU);
+	       chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_BDLPU);
 	wmb();
 	return 0;
 }
 
-static void dma_cleanup(struct ae9_dma_engine *dma)
+static int dma_cleanup(struct ae9_dma_engine *dma)
 {
 	struct creative_chip *chip = dma->chip;
+	unsigned int base = dspload_stream_base(chip);
+	void __iomem *sd_ctl = chip->hda_regs + base + AZX_REG_SD_CTL;
+	bool keep_buffers;
+	int err;
 	u32 ctl;
 
-	ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL) & SD_CTL_WMASK;
-	writel(ctl & ~SD_CTL_DMA_START,
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
+	ctl = readl(sd_ctl) & SD_CTL_WMASK;
+	writel(ctl & ~SD_CTL_DMA_START, sd_ctl);
 	wmb();
 	/* Windows resets the download stream right after the transfer. Not
 	 * confirmed (logged): the stream may still fetch them, so the buffers
 	 * are kept, a small leak, as ae9_bdl_may_free() keeps a BDL */
-	if (creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE, SD_CTL_STREAM_RESET, 0, 50, 50,
-				  "firmware download end") == -EIO) {
+	err = creative_ae9_sd_reset(chip, base, SD_CTL_STREAM_RESET, 0,
+				    50, 50, "firmware download end");
+	keep_buffers = !ae9_is_zxr(chip) && err == -EIO;
+	if (ae9_is_zxr(chip) && !pci_dev_is_disconnected(chip->pci)) {
+		int stop_err = readl_poll_timeout(sd_ctl, ctl,
+						 ctl != U32_MAX &&
+						 !(ctl & SD_CTL_DMA_START),
+						 50, 20000);
+
+		if (err || stop_err) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&chip->lock, flags);
+			WRITE_ONCE(chip->card_hung, true);
+			spin_unlock_irqrestore(&chip->lock, flags);
+			pci_clear_master(chip->pci);
+			dev_err(chip->dev,
+				"ZxR: firmware DMA reset or stop unconfirmed; bus mastering disabled\n");
+			err = err ?: stop_err;
+		}
+		keep_buffers = stop_err != 0;
+	}
+	if (keep_buffers) {
 		dev_warn(chip->dev, "dspxfr: the download stream's buffers are kept, not freed (%d kept)\n",
 			 atomic_inc_return(&chip->bdl_leaks));
 		creative_ae9_health_notify(chip);
 		dma->buf = dma->bdl = NULL;
-		return;
+		return err;
 	}
 	if (dma->buf)
 		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE), dma->buf,
@@ -2752,18 +2784,19 @@ static void dma_cleanup(struct ae9_dma_engine *dma)
 		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES), dma->bdl,
 				  dma->bdl_dma);
 	dma->buf = dma->bdl = NULL;
+	return err;
 }
 
 static void dma_run(struct ae9_dma_engine *dma, bool run)
 {
 	struct creative_chip *chip = dma->chip;
-	u32 ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
+	u32 ctl = readl(chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CTL);
 
 	if (run)
 		ctl |= SD_CTL_DMA_START;
 	else
 		ctl &= ~SD_CTL_DMA_START;
-	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
+	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CTL);
 	wmb();
 }
 
@@ -2898,16 +2931,16 @@ static int dspxfr_one_seg(struct creative_chip *chip,
 				 status < 0 ? " (its status unreadable)" : "");
 			return -EIO;
 		}
-		lpib0 = readl(chip->hda_regs + DSPLOAD_STREAM_BASE +
+		lpib0 = readl(chip->hda_regs + dspload_stream_base(chip) +
 			      AZX_REG_SD_LPIB);
 		dma_run(dma, true);
 		usleep_range(2000, 3000);
-		lpib1 = readl(chip->hda_regs + DSPLOAD_STREAM_BASE +
+		lpib1 = readl(chip->hda_regs + dspload_stream_base(chip) +
 			      AZX_REG_SD_LPIB);
 		dev_info(chip->dev,
 			 "dspxfr chunk: addx=0x%x words=%u LPIB %x->%x sd_ctl=%x\n",
 			 chip_addx, run_size_words, lpib0, lpib1,
-			 readl(chip->hda_regs + DSPLOAD_STREAM_BASE +
+			 readl(chip->hda_regs + dspload_stream_base(chip) +
 			       AZX_REG_SD_CTL));
 		if (creative_ae9_gone(chip, "firmware chunk start"))
 			return -ENODEV;
@@ -2993,15 +3026,15 @@ static void dspxfr_cleanup_verb(struct creative_chip *chip, u16 verb, u16 payloa
 	}
 }
 
-static int dspxfr_image(struct creative_chip *chip,
-			const struct ae9_dsp_image_seg *fls_data,
-			unsigned int sample_rate, unsigned short channels)
+static int dspxfr_image_chan(struct creative_chip *chip,
+			     const struct ae9_dsp_image_seg *fls_data,
+			     unsigned int sample_rate, unsigned short channels,
+			     unsigned int dma_chan)
 {
 	struct ae9_dma_engine dma;
 	unsigned short hda_format;
 	unsigned int response, port_map_mask = 0;
-	unsigned int dma_chan = 0;
-	int status;
+	int status, cleanup_status;
 
 	memset(&dma, 0, sizeof(dma));
 	dma.chip = chip;
@@ -3009,10 +3042,10 @@ static int dspxfr_image(struct creative_chip *chip,
 	dma.hda_format = hda_format;
 
 	/* set node 0x15 (chip ctrl) converter format */
-	verb_send(chip,
-		creative_ae9_verb(CAD, WIDGET_CHIP_CTRL,
-				  VENDOR_CHIPIO_STREAM_FORMAT,
-				  hda_format & 0xffff), &response);
+	status = verb_send(chip, creative_ae9_verb(CAD, WIDGET_CHIP_CTRL,
+			   VENDOR_CHIPIO_STREAM_FORMAT, hda_format), &response);
+	if (ae9_is_zxr(chip) && status)
+		return status;
 
 	status = dma_prepare(&dma);
 	dev_info(chip->dev, "dspxfr: dma_prepare ret=%d\n", status);
@@ -3020,15 +3053,29 @@ static int dspxfr_image(struct creative_chip *chip,
 		return status;
 
 	/* Windows binds node 0x15 to the load stream before allocating ports */
-	verb_send(chip,
-		  creative_ae9_verb(CAD, WIDGET_CHIP_CTRL, 0x706,
-				    (dma.stream_tag << 4)), &response);
+	if (!ae9_is_zxr(chip))
+		verb_send(chip, creative_ae9_verb(CAD, WIDGET_CHIP_CTRL, 0x706,
+			  dma.stream_tag << 4), &response);
 
 	status = dsp_allocate_ports_format(chip, hda_format, &port_map_mask);
 	dev_info(chip->dev, "dspxfr: alloc_ports ret=%d port_map_mask=0x%x\n",
 		 status, port_map_mask);
-	if (status < 0)
+	if (status < 0) {
+		if (ae9_is_zxr(chip))
+			goto cleanup_ports;
 		goto exit;
+	}
+	if (ae9_is_zxr(chip)) {
+		/* The upstream ZxR path allocates ports before binding. */
+		if (!port_map_mask || port_map_mask == U32_MAX) {
+			status = -ENOSPC;
+			goto cleanup_ports;
+		}
+		status = verb_send(chip, creative_ae9_verb(CAD, WIDGET_CHIP_CTRL,
+				   0x706, dma.stream_tag << 4), &response);
+		if (status)
+			goto cleanup_ports;
+	}
 	/*
 	 * If the DSP is cold (no firmware running yet), port allocation
 	 * returns 0 because the ChipIO port allocator isn't initialised.
@@ -3066,11 +3113,25 @@ static int dspxfr_image(struct creative_chip *chip,
 
 	/* free the ports, then unbind, as Windows does (capture seq 4534-4538)
 	 * and upstream ca0132's dspxfr_image does */
+cleanup_ports:
 	dspxfr_cleanup_verb(chip, VENDOR_CHIPIO_PORT_FREE_SET, 0x10, "port free");
 	dspxfr_cleanup_verb(chip, 0x706, 0, "unbind");
 exit:
-	dma_cleanup(&dma);
-	return status;
+	cleanup_status = dma_cleanup(&dma);
+	return ae9_is_zxr(chip) ? status ?: cleanup_status : status;
+}
+
+/*
+ * The AE-9 and the default ZxR path transfer with DSP DMA channel 0. The
+ * Windows ZxR overlay transfer uses the channel it allocates with
+ * MASTERCONTROL 0x0a, so the ZxR experiment calls the channel-taking
+ * variant directly.
+ */
+static int dspxfr_image(struct creative_chip *chip,
+			const struct ae9_dsp_image_seg *fls_data,
+			unsigned int sample_rate, unsigned short channels)
+{
+	return dspxfr_image_chan(chip, fls_data, sample_rate, channels, 0);
 }
 
 static int dspload_image(struct creative_chip *chip,
@@ -3129,6 +3190,8 @@ static bool dspload_is_loaded(struct creative_chip *chip)
 		return false;
 	return data == 1;
 }
+
+#include "creative_zxr_dsp.c"
 
 /* ------------------------------------------------------------------ */
 /* DSP parameter set (SCP) + output routing				  */
@@ -3755,16 +3818,17 @@ int creative_dsp_prepare(struct creative_chip *chip)
 	 * -EINVAL. Explicitly stop and reset it here regardless of state.
 	 */
 	{
-		u32 ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL) & SD_CTL_WMASK;
+		void __iomem *sd = chip->hda_regs + dspload_stream_base(chip);
+		u32 ctl = readl(sd + AZX_REG_SD_CTL) & SD_CTL_WMASK;
 		/* Stop DMA */
 		writel(ctl & ~SD_CTL_DMA_START,
-		       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
+		       sd + AZX_REG_SD_CTL);
 		wmb();
 		udelay(50);
 		/* Assert stream reset, then deassert it; not confirmed: logged
 		 * and counted, and the download's own reset (dma_prepare())
 		 * fails the load if it still isn't */
-		creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE, ctl | SD_CTL_STREAM_RESET,
+		creative_ae9_sd_reset(chip, dspload_stream_base(chip), ctl | SD_CTL_STREAM_RESET,
 				      ctl & ~(SD_CTL_DMA_START | SD_CTL_STREAM_RESET), 100, 50,
 				      "firmware stream before the download");
 	}
@@ -3862,7 +3926,7 @@ static int dspio_set_uint_param(struct creative_chip *chip, int mod_id,
  * VoiceFx, Creative's installer; names from its string table). Value 0 is
  * the on switch (0x95/0x0a), then Creative's 8 values for reqs 0x0b-0x12.
  * Robot matches Windows' captured values. */
-static const struct { const char *name; u32 vals[9]; } cv_voicefx[] = {
+static const struct creative_ae9_voicefx_preset cv_voicefx[] = {
 	{ "Neutral",       { 0x00000000, 0x43C80000, 0x44AF0000, 0x44FA0000, 0x3F800000, 0x3F800000, 0x3F800000, 0x00000000, 0x00000000 } },
 	{ "Male",          { 0x3F800000, 0x43C80000, 0x44AF0000, 0x44FA0000, 0x3F19999A, 0x3F866666, 0x3F800000, 0x00000000, 0x00000000 } },
 	{ "Female",        { 0x3F800000, 0x43C80000, 0x44AF0000, 0x450AC000, 0x4017AE14, 0x3F6B851F, 0x3F800000, 0x00000000, 0x00000000 } },
@@ -3882,6 +3946,13 @@ static const struct { const char *name; u32 vals[9]; } cv_voicefx[] = {
 	{ "Chipmunk",      { 0x3F800000, 0x43C80000, 0x44AF0000, 0x44FA0000, 0x3F800000, 0x3F1A043A, 0x3F800000, 0x00000000, 0x00000000 } },
 	{ "Robot",         { 0x3F800000, 0x43C80000, 0x44AF0000, 0x44FA0000, 0x3FB26E98, 0x3F800000, 0xBC070111, 0x00000000, 0x00000000 } },
 };
+
+const struct creative_ae9_voicefx_preset *
+creative_ae9_voicefx_presets(unsigned int *count)
+{
+	*count = ARRAY_SIZE(cv_voicefx);
+	return cv_voicefx;
+}
 
 /* Mic EQ presets: 8 band gains (dB) for the bands Windows sets at boot
  * (0x1c-0x23 = 62 Hz ... 6 kHz). Captured: DM-1; the other nine presets

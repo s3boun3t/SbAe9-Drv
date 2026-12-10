@@ -9,6 +9,7 @@ snd-hda-codec-creative-ae9-objs := creative_ae9_core.o creative_ae9_corb.o creat
 # _pcm.c, _seq.c and _seq_run.c, which #include them at their end (kbuild
 # tracks them as those objects' dependencies). Every source file listed
 # here and there must be in the module's source tree (DKMS, packages).
+# The experimental ZxR files and creative_board_id.c are included the same way.
 
 obj-m += snd-hda-codec-creative-ae9.o
 

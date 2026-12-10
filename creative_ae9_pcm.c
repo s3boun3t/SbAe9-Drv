@@ -16,6 +16,7 @@
 #include <linux/hrtimer.h>
 #include <linux/math64.h>
 #include <linux/seq_file.h>
+#include <linux/sizes.h>
 #include <linux/uio.h>
 #include <sound/control.h>
 #include <sound/pcm.h>
@@ -34,7 +35,6 @@
  * (main playback, firmware/overlay load) and SD5 (headphone-profile
  * upload) taken; INTCTL/INTSTS bit 6 */
 #define CREATIVE_OPT_STREAM_TAG	3
-#define CREATIVE_OPT_STREAM_BASE	0x140
 #define CREATIVE_PCM_CODEC_ADDR	1	/* main codec */
 #define CREATIVE_PCM_DAC_NID	0x02	/* front DSP DAC */
 #define CREATIVE_PCM_BDL_MAX		32	/* one entry per period */
@@ -238,7 +238,10 @@ void creative_ae9_dma_dump(struct creative_chip *chip, const char *why)
 {
 	u16 g = readw(chip->hda_regs + AZX_REG_GCAP);
 	unsigned int n, i;
-	static const char * const xname[3] = { "optical in", "What U Hear", "rear RCA in" };
+	static const char * const xname[AE9_XCAP_SLOTS] = {
+		"optical in", "What U Hear", "rear RCA in",
+		"ZxR optical in", "ZxR line in"
+	};
 
 	if (g == 0xffff) {
 		dev_err(chip->dev, "dma dump (%s): the controller reads all ones\n", why);
@@ -264,10 +267,16 @@ void creative_ae9_dma_dump(struct creative_chip *chip, const char *why)
 			readl(chip->hda_regs + base + AZX_REG_SD_BDLPU), bdl,
 			ctl & SD_CTL_DMA_START ? " RUN" : "");
 	}
+	/* CORB can call this without the ZxR PCM lock. A descriptor can
+	 * still be dumped above, but its coherent BDL may be freed now.
+	 */
+	if (ae9_is_zxr(chip))
+		return;
+
 	ae9_dma_dump_bdl(chip, "playback", chip->playback_bdl, chip->playback_bdl_dma);
 	ae9_dma_dump_bdl(chip, "optical out", chip->opt_bdl, chip->opt_bdl_dma);
 	ae9_dma_dump_bdl(chip, "mic", chip->cap_bdl, chip->cap_bdl_dma);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < ARRAY_SIZE(chip->xcap); i++)
 		ae9_dma_dump_bdl(chip, xname[i], chip->xcap[i].bdl, chip->xcap[i].bdl_dma);
 }
 
@@ -532,15 +541,22 @@ static int creative_ae9_stream_start(struct creative_chip *chip,
 	return 0;
 }
 
+static void ae9_sd_clear_run(struct creative_chip *chip, unsigned int base,
+			     u32 ctl)
+{
+	ctl &= ~SD_CTL_DMA_START;
+	writel(ctl & SD_CTL_WMASK,
+			 chip->hda_regs + base + AZX_REG_SD_CTL);
+	/* Order the stop write before subsequent descriptor writes. */
+	wmb();
+}
+
 static void creative_ae9_stream_stop(struct creative_chip *chip,
 				      unsigned int base)
 {
-	u32 ctl;
+	u32 ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 
-	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-	ctl &= ~SD_CTL_DMA_START;
-	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
-	wmb();
+	ae9_sd_clear_run(chip, base, ctl);
 	ae9_sd_wait_stopped(chip, base, "after stop");
 }
 
@@ -741,8 +757,10 @@ static int ae9_spdif_verb(struct creative_chip *chip, unsigned int nid,
 			  unsigned int verb, unsigned int payload)
 {
 	u32 resp;
+	int err;
 
-	return ae9_spdif_verb_resp(chip, nid, verb, payload, &resp);
+	err = ae9_spdif_verb_resp(chip, nid, verb, payload, &resp);
+	return err ?: (ae9_is_zxr(chip) && resp == U32_MAX ? -EIO : 0);
 }
 
 /*
@@ -784,6 +802,16 @@ MODULE_PARM_DESC(spdif_out, "Optical out on (1, default): the separate optical P
 #define AE7_SPDIF_DIG1_NONAUDIO	0x25
 #define AE7_SPDIF_FMT_NON_PCM	0x8000
 
+static int ae9_spdif_out_verb(struct creative_chip *chip, u16 verb, u16 val)
+{
+	int err = ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, verb, val);
+
+	/* Preserve the AE-9's best-effort sequence. ZxR prepare must fail
+	 * if it could not confirm the requested stream type.
+	 */
+	return ae9_is_zxr(chip) ? err : 0;
+}
+
 /*
  * Bind 0x05 to what should play (caller holds spdif_mutex). A new binding
  * goes in Windows' order (captures 6/7, notes 32v/37v): 0x70d with DigEn
@@ -791,7 +819,7 @@ MODULE_PARM_DESC(spdif_out, "Optical out on (1, default): the separate optical P
  * the stream tag. The same binding again only re-sends format and tag: a
  * resume's boot replay resets 0x05 behind our back.
  */
-static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
+static int ae9_spdif_out_apply_locked(struct creative_chip *chip)
 {
 	bool opt = chip->opt_format != 0;
 	/* a board with its own mirror (the AE-7's source switch) never binds
@@ -801,16 +829,18 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 	u16 fmt = opt ? chip->opt_format :
 		  chip->spdif_mirror && !own_mirror ? chip->pb_format : 0;
 	unsigned int tag = opt ? CREATIVE_OPT_STREAM_TAG : CREATIVE_PCM_STREAM_TAG;
-	bool nonaudio = opt && (chip->spdif_aes[0] & IEC958_AES0_NONAUDIO);
+	bool nonaudio = opt && ((chip->spdif_aes[0] & IEC958_AES0_NONAUDIO) ||
+			       (ae9_is_zxr(chip) && chip->zxr_optical_nonaudio));
 	u8 dig1 = AE9_SPDIF_DIG1_PCM | (nonaudio ? AE9_SPDIF_DIG1_NONAUDIO : 0);
 	u16 conv_fmt = fmt;
 	u32 want = 0;
+	int err = 0;
 
 	/* the AE-7's non-audio stream as Windows' encoder sends it (W7 seq
 	 * 13930-13932): the converter's format with the non-PCM type bit,
 	 * 0x70d without COPY. The AE-9 keeps its receiver-proven 0x35 and
 	 * plain format (capture 6). */
-	if (nonaudio && !ae9_has(chip, AE9_CAP_CODEC2)) {
+	if (nonaudio && !ae9_is_zxr(chip) && !ae9_has(chip, AE9_CAP_CODEC2)) {
 		dig1 = AE7_SPDIF_DIG1_NONAUDIO;
 		conv_fmt |= AE7_SPDIF_FMT_NON_PCM;
 	}
@@ -828,34 +858,38 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 	 * converter 0x05 stays unbound (optical silent) until the path changes */
 	if (READ_ONCE(chip->ae7.spdif_hold))
 		want = 0;
-	if (want && want != chip->spdif_out_sent) {
+	if (want && (want != chip->spdif_out_sent || ae9_is_zxr(chip))) {
 		/* unbound first: Windows changes format and flag only on an
 		 * unbound converter. Switching from the mirror (tag 1, 24-bit)
 		 * straight to a 16-bit optical stream without it played the
 		 * left channel right and the right as full-scale noise
 		 * (2026-11-08) */
-		if (chip->spdif_out_sent)
-			ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, 0);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x70d, dig1 & ~1);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, conv_fmt);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x70d, dig1);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, tag << 4);
+		if (chip->spdif_out_sent || ae9_is_zxr(chip))
+			err = ae9_spdif_out_verb(chip, 0x706, 0);
+		err = err ?: ae9_spdif_out_verb(chip, 0x70d, dig1 & ~1);
+		err = err ?: ae9_spdif_out_verb(chip, 0x2, conv_fmt);
+		err = err ?: ae9_spdif_out_verb(chip, 0x70d, dig1);
+		err = err ?: ae9_spdif_out_verb(chip, 0x706, tag << 4);
 	} else if (want) {
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, conv_fmt);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, tag << 4);
-	} else if (chip->spdif_out_sent) {
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, 0);
-		if (chip->spdif_out_sent >> 24)		/* back to PCM */
-			ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x70d, AE9_SPDIF_DIG1_PCM);
+		err = ae9_spdif_out_verb(chip, 0x2, conv_fmt);
+		err = err ?: ae9_spdif_out_verb(chip, 0x706, tag << 4);
+	} else if (chip->spdif_out_sent || ae9_is_zxr(chip)) {
+		err = ae9_spdif_out_verb(chip, 0x706, 0);
+		if (chip->spdif_out_sent >> 24 || ae9_is_zxr(chip))
+			err = err ?: ae9_spdif_out_verb(chip, 0x70d,
+						       AE9_SPDIF_DIG1_PCM);
 	}
+	if (err)
+		return err;
 	if (want != chip->spdif_out_sent)
 		ae9_dbg(chip, "optical out: %s (format 0x%04x%s)\n",
 			!want ? "no stream (silent)" : opt ? "separate stream" :
 			"following the main stream", (want >> 8) & 0xffff,
 			nonaudio ? ", non-audio" : "");
 	chip->spdif_out_sent = want;
-	if (src)			/* the mirror on once 0x05 is idle */
+	if (src)
 		chip->board->ops->spdif_source(chip, true);
+	return 0;
 }
 
 static void ae9_spdif_out_apply(struct creative_chip *chip)
@@ -875,14 +909,55 @@ static int spdif_out_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
-	uv->value.integer.value[0] = chip->spdif_out;
+	uv->value.integer.value[0] = READ_ONCE(chip->spdif_out);
 	return 0;
+}
+
+/* Implemented in creative_zxr_pcm.c. */
+static void zxr_optical_error_locked(struct creative_chip *chip, int err);
+
+static int zxr_spdif_switch_put(struct creative_chip *chip, bool on,
+				bool *setting)
+{
+	bool previous;
+	int err = 0;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+
+	mutex_lock(&chip->zxr_mutex);
+	mutex_lock(&chip->spdif_mutex);
+	previous = *setting;
+	if (on == previous)
+		goto out;
+
+	WRITE_ONCE(*setting, on);
+	/* On ZxR, a preference can be set before the DBpro is awake. */
+	if (READ_ONCE(chip->zxr_optical_ready))
+		err = ae9_spdif_out_apply_locked(chip);
+	if (err) {
+		int recovery;
+
+		WRITE_ONCE(*setting, previous);
+		recovery = ae9_spdif_out_apply_locked(chip);
+		if (recovery)
+			zxr_optical_error_locked(chip, recovery);
+	} else {
+		err = 1;
+	}
+out:
+	mutex_unlock(&chip->spdif_mutex);
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
 }
 
 static int spdif_out_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 	bool on = !!uv->value.integer.value[0];
+
+	if (ae9_is_zxr(chip))
+		return zxr_spdif_switch_put(chip, on, &chip->spdif_out);
 
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
@@ -899,7 +974,7 @@ static int spdif_mirror_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
-	uv->value.integer.value[0] = chip->spdif_mirror;
+	uv->value.integer.value[0] = READ_ONCE(chip->spdif_mirror);
 	return 0;
 }
 
@@ -907,6 +982,9 @@ static int spdif_mirror_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 	bool on = !!uv->value.integer.value[0];
+
+	if (ae9_is_zxr(chip))
+		return zxr_spdif_switch_put(chip, on, &chip->spdif_mirror);
 
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
@@ -939,6 +1017,20 @@ static const struct snd_kcontrol_new spdif_out_control = {
 	.get = spdif_out_get,
 	.put = spdif_out_put,
 };
+
+/* Add the shared S/PDIF controls for the ZxR DBpro. */
+static int creative_zxr_spdif_add_controls(struct creative_chip *chip)
+{
+	int ret;
+
+	chip->spdif_out = READ_ONCE(spdif_out);
+	chip->spdif_mirror = READ_ONCE(optical_mirror);
+	ret = snd_ctl_add(chip->card, snd_ctl_new1(&spdif_out_control, chip));
+	if (ret < 0)
+		return ret;
+	return snd_ctl_add(chip->card,
+			   snd_ctl_new1(&spdif_mirror_control, chip));
+}
 
 /* ------------------------------------------------------------------ */
 /* Native DSD64 (pcm_dsd, on by default since 0.12.15)		  */
@@ -1960,7 +2052,8 @@ static int creative_ae9_pcm_close(struct snd_pcm_substream *substream)
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 
 	chip->substream = NULL;
-	chip->playback_substream = NULL;
+	WRITE_ONCE(chip->playback_substream, NULL);
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	/* relay_engaged stays set — relay remains engaged until driver shutdown */
 	return 0;
 }
@@ -2431,6 +2524,18 @@ static int creative_ae9_opt_close(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+static void ae9_opt_free_bdl(struct creative_chip *chip, const char *why)
+{
+	if (!chip->opt_bdl_raw)
+		return;
+	if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
+			     why))
+		dma_free_coherent(chip->dev, chip->opt_bdl_size,
+				  chip->opt_bdl_raw, chip->opt_bdl_dma);
+	chip->opt_bdl_raw = NULL;
+	chip->opt_bdl = NULL;
+}
+
 static int creative_ae9_opt_hw_params(struct snd_pcm_substream *substream,
 				      struct snd_pcm_hw_params *hw_params)
 {
@@ -2438,14 +2543,7 @@ static int creative_ae9_opt_hw_params(struct snd_pcm_substream *substream,
 	size_t alloc_size;
 	int ret;
 
-	if (chip->opt_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
-				     "optical out hw_params"))
-			dma_free_coherent(chip->dev, chip->opt_bdl_size,
-					  chip->opt_bdl_raw, chip->opt_bdl_dma);
-		chip->opt_bdl_raw = NULL;
-		chip->opt_bdl = NULL;
-	}
+	ae9_opt_free_bdl(chip, "optical out hw_params");
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
@@ -2458,7 +2556,6 @@ static int creative_ae9_opt_hw_params(struct snd_pcm_substream *substream,
 	}
 	chip->opt_bdl_size = alloc_size;
 	chip->opt_bdl = PTR_ALIGN(chip->opt_bdl_raw, 128);
-	chip->opt_bdl_dma = ALIGN(chip->opt_bdl_dma, 128);
 	chip->opt_period_size = params_period_bytes(hw_params);
 	return 0;
 }
@@ -2469,14 +2566,7 @@ static int creative_ae9_opt_hw_free(struct snd_pcm_substream *substream)
 
 	chip->opt_format = 0;
 	ae9_spdif_out_apply(chip);
-	if (chip->opt_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
-				     "optical out hw_free"))
-			dma_free_coherent(chip->dev, chip->opt_bdl_size,
-					  chip->opt_bdl_raw, chip->opt_bdl_dma);
-		chip->opt_bdl_raw = NULL;
-		chip->opt_bdl = NULL;
-	}
+	ae9_opt_free_bdl(chip, "optical out hw_free");
 	return snd_pcm_lib_free_pages(substream);
 }
 
@@ -2488,7 +2578,7 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	unsigned int buf_size = snd_pcm_lib_buffer_bytes(substream);
 	unsigned int period_size = snd_pcm_lib_period_bytes(substream);
 	u16 format;
-	dma_addr_t addr;
+	dma_addr_t addr, bdl_dma = ALIGN(chip->opt_bdl_dma, 128);
 	int i;
 	int err;
 
@@ -2528,9 +2618,9 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	creative_hda_writew(chip, base + AZX_REG_SD_FORMAT, format);
 	ae9_fifo_prepare(&chip->opt_fifo, format, frames_to_bytes(runtime, 1), runtime->rate);
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPL,
-			    lower_32_bits(chip->opt_bdl_dma));
+			    lower_32_bits(bdl_dma));
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPU,
-			    upper_32_bits(chip->opt_bdl_dma));
+			    upper_32_bits(bdl_dma));
 	ae9_dma_trace_prep(chip, "optical out", base, substream, chip->opt_bdl_dma);
 	chip->opt_format = format;
 	ae9_spdif_out_apply(chip);
@@ -2640,12 +2730,19 @@ static int ae9_iec958_default_put(struct snd_kcontrol *kc, struct snd_ctl_elem_v
 		return -ENODEV;
 
 	mutex_lock(&chip->spdif_mutex);
+	/* Set the stream type before prepare. */
+	if (ae9_is_zxr(chip) && READ_ONCE(chip->opt_format) &&
+	    ((chip->spdif_aes[0] ^ uv->value.iec958.status[0]) &
+	     IEC958_AES0_NONAUDIO)) {
+		mutex_unlock(&chip->spdif_mutex);
+		return -EBUSY;
+	}
 	for (i = 0; i < 4; i++) {
 		if (chip->spdif_aes[i] != uv->value.iec958.status[i])
 			changed = 1;
 		chip->spdif_aes[i] = uv->value.iec958.status[i];
 	}
-	if (changed)
+	if (changed && !ae9_is_zxr(chip))
 		ae9_spdif_out_apply_locked(chip);
 	mutex_unlock(&chip->spdif_mutex);
 	return changed;
@@ -2657,7 +2754,7 @@ static int ae9_iec958_mask_get(struct snd_kcontrol *kc, struct snd_ctl_elem_valu
 	return 0;
 }
 
-static void creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
+static int creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
 {
 	struct snd_kcontrol_new kn[] = {
 		{ .iface = SNDRV_CTL_ELEM_IFACE_PCM, .device = device,
@@ -2669,11 +2766,25 @@ static void creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
 		  .name = SNDRV_CTL_NAME_IEC958("", PLAYBACK, CON_MASK),
 		  .info = ae9_iec958_info, .get = ae9_iec958_mask_get },
 	};
+	struct snd_kcontrol *added[ARRAY_SIZE(kn)];
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(kn); i++)
-		if (snd_ctl_add(chip->card, snd_ctl_new1(&kn[i], chip)) < 0)
+	for (i = 0; i < ARRAY_SIZE(kn); i++) {
+		struct snd_kcontrol *ctl = snd_ctl_new1(&kn[i], chip);
+		int err = snd_ctl_add(chip->card, ctl);
+
+		if (err < 0) {
 			dev_warn(chip->dev, "optical: %s not added\n", kn[i].name);
+			if (ae9_is_zxr(chip)) {
+				while (i)
+					snd_ctl_remove(chip->card, added[--i]);
+				return err;
+			}
+			continue;
+		}
+		added[i] = ctl;
+	}
+	return 0;
 }
 
 static void creative_ae9_opt_new(struct creative_chip *chip)
@@ -2712,8 +2823,20 @@ static void creative_ae9_opt_new(struct creative_chip *chip)
 /* Windows' 96 kHz recording is the stream format 0x831 and the same	  */
 /* format on node 0x07, nothing else (VM capture 2026-11-05).		  */
 /* ------------------------------------------------------------------ */
-#define CREATIVE_CAP_STREAM_BASE	0x80	/* input stream descriptor 0 */
-#define CREATIVE_CAP_BDL_MAX		8
+/* Capture BDL entries. The ZxR WUH 5.1 capture needs more than 8 page
+ * entries for arbitrary period layouts (e.g. 8064-byte periods split at
+ * 4 KiB boundaries); the AE-9/AE-7 capture keeps the 8-entry ring it was
+ * tested with. */
+#define CREATIVE_CAP_BDL_MAX		64
+#define CREATIVE_CAP_BDL_DEFAULT	8
+
+/* the capture ring for this board: 64 entries for the ZxR page-split
+ * capture, 8 for the AE-9/AE-7 capture */
+static inline unsigned int creative_cap_bdl_max(const struct creative_chip *chip)
+{
+	return ae9_is_zxr(chip) ? CREATIVE_CAP_BDL_MAX :
+				  CREATIVE_CAP_BDL_DEFAULT;
+}
 
 /*
  * cap_bits: the recording's sample bits, 24 (default) or 32, as Windows'
@@ -2783,7 +2906,7 @@ static int creative_ae9_cap_open(struct snd_pcm_substream *substream)
 	runtime->hw.period_bytes_min = 1920;	/* 5 ms */
 	runtime->hw.period_bytes_max = 32 * 1024;
 	runtime->hw.periods_min = 2;
-	runtime->hw.periods_max = CREATIVE_CAP_BDL_MAX;
+	runtime->hw.periods_max = creative_cap_bdl_max(chip);
 	snd_pcm_hw_constraint_msbits(runtime, 0, 32, cap_bits_now());
 	snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
 	/* whole periods (any frame count here): buffer ends as playback */
@@ -2828,7 +2951,7 @@ static int creative_ae9_cap_hw_params(struct snd_pcm_substream *substream,
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
-	chip->cap_bdl_size = ae9_dma_size(chip, CREATIVE_CAP_BDL_MAX * 16 + 128);
+	chip->cap_bdl_size = ae9_dma_size(chip, creative_cap_bdl_max(chip) * 16 + 128);
 	chip->cap_bdl_raw = dma_alloc_coherent(chip->dev, chip->cap_bdl_size,
 					       &dma, GFP_KERNEL);
 	if (!chip->cap_bdl_raw) {
@@ -2874,14 +2997,14 @@ static int creative_ae9_cap_prepare(struct snd_pcm_substream *substream)
 	if (creative_ae9_dead(chip))	/* the card stopped answering */
 		return -ENODEV;
 
-	if (periods > CREATIVE_CAP_BDL_MAX)
+	if (periods > creative_cap_bdl_max(chip))
 		return -EINVAL;
 	ae9_wait_hp_upload(chip);
 	err = creative_ae9_stream_reset(chip, base);
 	if (err)
 		return err;
 
-	memset(chip->cap_bdl, 0, CREATIVE_CAP_BDL_MAX * 16);
+	memset(chip->cap_bdl, 0, creative_cap_bdl_max(chip) * 16);
 	for (i = 0; i < periods; i++) {
 		__le64 *bdl_addr = chip->cap_bdl + i * 16;
 		__le32 *bdl_len = chip->cap_bdl + i * 16 + 8;
@@ -3026,6 +3149,8 @@ struct ae9_xcap {
 	unsigned int	base, tag, cad, nid;
 	unsigned int	rates, rate_min, rate_max;
 	unsigned int	signal_pin;	/* codec pin whose sense says "signal", 0 none */
+	unsigned int	in_pin;		/* DBpro input pin (ZxR), 0 none */
+	bool		in_pin_amp;	/* unmute that pin's input amp */
 };
 
 static const struct ae9_xcap ae9_xcaps[3] = {
@@ -3035,7 +3160,7 @@ static const struct ae9_xcap ae9_xcaps[3] = {
 	  SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
 	  SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000,
 	  44100, 192000, AE9_SPDIF_IN_PIN },
-	{ "AE-9 What U Hear", 0xc0, 3, 1, 0x0a,
+	{ "AE-9 What U Hear", 0x80 + 0x20 * AE9_WUH_STREAM_IDX, 3, 1, 0x0a,
 	  SNDRV_PCM_RATE_48000, 48000, 48000, 0 },
 	/* no 176.4 kHz: ADC 0x08's rate list (param 0x0a = 0x000a05e4, also in
 	 * Windows' boot read) has
@@ -3045,7 +3170,50 @@ static const struct ae9_xcap ae9_xcaps[3] = {
 	  SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000,
 	  44100, 192000, 0 },
 };
-#define AE9_XCAP_WUH	1
+
+/*
+ * The ZxR's DBpro (codec 2) input side, from upstream QUIRK_ZXR_DBPRO:
+ * ADC 0x09 + pin 0x0e is TOSLINK in, ADC 0x08 + pin 0x11 is the RCA
+ * line-in. Tags 4 and 5 are free here (ZxR mic uses 2, What U Hear 3).
+ *
+ * Both converters are the CA0132 capture ADCs used on the AE-9's codec 2
+ * and are not limited to 48 kHz:
+ *   - ZxR hardware read (debugfs cmd, 2026-12-05/06):
+ *       params 2 0x08 0x0a -> 0x000a05e4
+ *     = 16/44.1/48/88.2/96/192 kHz, 16/24-bit (bits 2,5,6,7,8,10).
+ *   - AE-9 codec 2 (same ADC family, Windows boot read):
+ *       ADC 0x08 -> 0x000a05e4, ADC 0x09 -> 0x000a05f0 (adds 32 kHz).
+ * The DBpro optical link is specified to 96 kHz, so expose the proven
+ * 44.1/48/88.2/96 set on both inputs and leave out the 192 kHz bit.
+ * 48 kHz stays the Windows endpoint default (INF EPConfig), so existing
+ * 48 kHz apps are unaffected. The codec-2 capture path has no DSP clock
+ * or resampler step: prepare() writes the ALSA rate into SDnFMT and the
+ * converter's SET_STREAM_FORMAT. tests/zxr-v8-dbpro-rates.sh validates
+ * the advertised set and each rate with a guarded arecord.
+ */
+static const struct ae9_xcap zxr_xcaps[2] = {
+	{ .name = "Sound Blaster ZxR DBpro Optical In", .base = 0xa0, .tag = 4,
+	  .cad = ZXR_DBPRO_CAD, .nid = 0x09,
+	  .rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |
+		   SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000,
+	  .rate_min = 44100, .rate_max = 96000,
+	  .signal_pin = 0x0e, .in_pin = 0x0e },
+	{ .name = "Sound Blaster ZxR DBpro Rear RCA In", .base = 0xe0, .tag = 5,
+	  .cad = ZXR_DBPRO_CAD, .nid = 0x08,
+	  .rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |
+		   SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000,
+	  .rate_min = 44100, .rate_max = 96000,
+	  .in_pin = 0x11, .in_pin_amp = true },
+};
+
+static const struct ae9_xcap *ae9_xcap_desc(const struct creative_chip *chip,
+					    unsigned int i)
+{
+	if (ae9_is_zxr(chip) && i >= ZXR_XCAP_OPTICAL_IN &&
+	    i <= ZXR_XCAP_LINE_IN)
+		return &zxr_xcaps[i - ZXR_XCAP_OPTICAL_IN];
+	return &ae9_xcaps[i];
+}
 
 /*
  * What U Hear at 96 kHz: only the stream and ADC 0x0a format change, as
@@ -3059,25 +3227,53 @@ static const struct ae9_xcap ae9_xcaps[3] = {
 
 
 
-/* PCM device n (1, 2, 3) -> table index */
-static unsigned int ae9_xcap_idx(struct snd_pcm_substream *substream)
+/* AE-9 PCM devices 1..3 map to slots 0..2; the ZxR uses slots 3 and 4. */
+static unsigned int ae9_xcap_idx_for_device(const struct creative_chip *chip,
+					    unsigned int device)
 {
-	return substream->pcm->device - 1;
+	if (ae9_is_zxr(chip)) {
+		if (device == ZXR_OPTICAL_IN_PCM)
+			return ZXR_XCAP_OPTICAL_IN;
+		if (device == ZXR_LINE_IN_PCM)
+			return ZXR_XCAP_LINE_IN;
+		if (device == AE9_XCAP_WUH + 1)
+			return AE9_XCAP_WUH;
+		return AE9_XCAP_WUH;
+	}
+	return device - 1;
 }
 
-/* one verb to a capture device's codec: 12-bit verb + 8-bit payload, or
- * (verb < 0x10) a 4-bit verb + 16-bit payload */
+static unsigned int ae9_xcap_idx(struct snd_pcm_substream *substream)
+{
+	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+
+	return ae9_xcap_idx_for_device(chip, substream->pcm->device);
+}
+
+/* One verb to a capture device's codec: 12-bit verb + 8-bit payload, or
+ * (verb < 0x10) a 4-bit verb + 16-bit payload. Amp writes (0x300) really
+ * carry 16 bits in the low half, so keep the whole payload: its high byte
+ * lands in the verb's upper bits, as creative_ae9_verb() does.
+ */
 static int ae9_xcap_verb(struct creative_chip *chip, const struct ae9_xcap *x,
 			 unsigned int nid, unsigned int verb, unsigned int payload,
 			 u32 *resp)
 {
-	u32 v = (x->cad << 28) | (nid << 20), r;
+	u32 v = (x->cad << 28) | (nid << 20), reply = U32_MAX;
+	int err;
 
 	v |= verb < 0x10 ? (verb << 16) | (payload & 0xffff) :
-			   (verb << 8) | (payload & 0xff);
+			   (verb << 8) | (payload & 0xffff);
+	if (!resp)
+		resp = &reply;
 	if (chip->corb_buf)
-		return creative_ae9_corb_send_verb_sync(chip, v, resp ? resp : &r);
-	return creative_ae9_icw_send_verb(chip, v, resp ? resp : &r);
+		err = creative_ae9_corb_send_verb_sync(chip, v, resp);
+	else
+		err = creative_ae9_icw_send_verb(chip, v, resp);
+	if (!err && ae9_is_zxr(chip) && x->cad == ZXR_DBPRO_CAD &&
+	    *resp == U32_MAX)
+		return -EIO;
+	return err;
 }
 
 static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
@@ -3085,9 +3281,15 @@ static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int i = ae9_xcap_idx(substream);
-	const struct ae9_xcap *x = &ae9_xcaps[i];
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
 	int err;
 
+	if (ae9_is_zxr(chip)) {
+		if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
+			return -ENODEV;
+		if (READ_ONCE(chip->suspended) || !READ_ONCE(chip->dsp_done))
+			return -EBUSY;
+	}
 	chip->xcap[i].substream = substream;
 	runtime->hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			   SNDRV_PCM_INFO_INTERLEAVED;
@@ -3116,11 +3318,24 @@ static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
 		snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_CHANNELS,
 					   &wuh_ch_list);
 	}
-	runtime->hw.buffer_bytes_max = CREATIVE_PCM_BUF_MAX;
-	runtime->hw.period_bytes_min = 1024;
-	runtime->hw.period_bytes_max = CREATIVE_PCM_BUF_MAX / 2;
-	runtime->hw.periods_min = 2;
-	runtime->hw.periods_max = CREATIVE_CAP_BDL_MAX;
+	if (ae9_is_zxr(chip)) {
+		/* CTHDA descriptors must not span a 4 KiB boundary; the ZxR
+		 * prepare splits a period into page entries. Same range as
+		 * the other ZxR PCMs: 256 bytes (64 S16 stereo frames) up to
+		 * two 8-entry rings (16 KiB), with the 128-byte BDL address
+		 * step added below. */
+		runtime->hw.buffer_bytes_max = 32 * SZ_4K;
+		runtime->hw.period_bytes_min = 256;
+		runtime->hw.period_bytes_max = SZ_4K;
+		runtime->hw.periods_min = 2;
+		runtime->hw.periods_max = 32;
+	} else {
+		runtime->hw.buffer_bytes_max = CREATIVE_PCM_BUF_MAX;
+		runtime->hw.period_bytes_min = 1024;
+		runtime->hw.period_bytes_max = CREATIVE_PCM_BUF_MAX / 2;
+		runtime->hw.periods_min = 2;
+		runtime->hw.periods_max = creative_cap_bdl_max(chip);
+	}
 	snd_pcm_hw_constraint_msbits(runtime, 0, 32, 24);
 	snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
 	/* whole periods; BDL entries want 128-byte aligned addresses */
@@ -3131,11 +3346,20 @@ static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
 	return err;
 }
 
+static bool zxr_dbpro_capture(const struct creative_chip *chip, unsigned int i)
+{
+	return ae9_is_zxr(chip) &&
+	       (i == ZXR_XCAP_OPTICAL_IN || i == ZXR_XCAP_LINE_IN);
+}
+
 static int creative_ae9_xcap_close(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
 
-	chip->xcap[ae9_xcap_idx(substream)].substream = NULL;
+	WRITE_ONCE(chip->xcap[i].substream, NULL);
+	if (zxr_dbpro_capture(chip, i) && chip->zxr_irq_registered)
+		synchronize_irq(chip->pci->irq);
 	return 0;
 }
 
@@ -3144,7 +3368,8 @@ static void creative_ae9_xcap_bdl_free(struct creative_chip *chip, unsigned int 
 	struct ae9_xcap_state *st = &chip->xcap[i];
 
 	if (st->bdl_raw) {
-		if (ae9_bdl_may_free(chip, ae9_xcaps[i].base, st->bdl_dma, "capture BDL free"))
+		if (ae9_bdl_may_free(chip, ae9_xcap_desc(chip, i)->base, st->bdl_dma,
+				     "capture BDL free"))
 			dma_free_coherent(chip->dev, st->bdl_size, st->bdl_raw, st->bdl_dma);
 		st->bdl_raw = NULL;
 		st->bdl = NULL;
@@ -3159,11 +3384,19 @@ static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	int ret;
 
+	/* The ZxR DBpro captures use the page-splitting BDL filler; reject a
+	 * layout that would need more than the 64-entry ring before touching
+	 * DMA state. */
+	if (ae9_is_zxr(chip) &&
+	    creative_zxr_bdl_fill(NULL, params_period_bytes(hw_params),
+				  params_periods(hw_params), 0,
+				  creative_cap_bdl_max(chip)) < 0)
+		return -EINVAL;
 	creative_ae9_xcap_bdl_free(chip, i);
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
-	st->bdl_size = ae9_dma_size(chip, CREATIVE_CAP_BDL_MAX * 16 + 128);
+	st->bdl_size = ae9_dma_size(chip, creative_cap_bdl_max(chip) * 16 + 128);
 	st->bdl_raw = dma_alloc_coherent(chip->dev, st->bdl_size, &st->bdl_dma,
 					 GFP_KERNEL);
 	if (!st->bdl_raw) {
@@ -3174,20 +3407,198 @@ static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+/* Implemented in creative_zxr_pcm.c, included below. */
+static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base);
+static int zxr_card_ready(struct creative_chip *chip);
+static void zxr_retain_audio(struct snd_pcm_substream *substream,
+			     struct zxr_retained_dma *held);
+static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
+				struct zxr_retained_dma *held);
+
+void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	chip->xcap[ZXR_XCAP_OPTICAL_IN].dbpro_prepared = false;
+	chip->xcap[ZXR_XCAP_LINE_IN].dbpro_prepared = false;
+	if (lost)
+		WRITE_ONCE(chip->zxr_dbpro_unresponsive, true);
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+}
+
+static int zxr_dbpro_set_prepared(struct creative_chip *chip, unsigned int i,
+				  bool prepared)
+{
+	unsigned long flags;
+	int err = 0;
+
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	if (prepared && READ_ONCE(chip->zxr_dbpro_unresponsive))
+		err = -ENODEV;
+	chip->xcap[i].dbpro_prepared = prepared && !err;
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	return err;
+}
+
+static struct zxr_retained_dma *zxr_dbpro_retained(struct creative_chip *chip,
+						   unsigned int i)
+{
+	return &chip->zxr_retained[i == ZXR_XCAP_OPTICAL_IN ?
+				  ZXR_PCM_DBPRO_OPTICAL : ZXR_PCM_DBPRO_RCA];
+}
+
+static int zxr_dbpro_free_dma(struct creative_chip *chip,
+			      struct snd_pcm_substream *substream, unsigned int i)
+{
+	struct ae9_xcap_state *st = &chip->xcap[i];
+	struct zxr_retained_dma *held = zxr_dbpro_retained(chip, i);
+	int err;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!st->bdl_raw)
+		return 0;
+	err = zxr_pcm_fence(chip, ae9_xcap_desc(chip, i)->base);
+	if (err == -ETIMEDOUT) {
+		zxr_retain_xcap_bdl(st, held);
+		zxr_retain_audio(substream, held);
+		dev_err(chip->dev, "ZxR: retaining PCM %u DMA buffers until controller reset\n",
+			substream->pcm->device);
+	} else {
+		dma_free_coherent(chip->dev, st->bdl_size, st->bdl_raw, st->bdl_dma);
+		st->bdl_raw = NULL;
+		st->bdl = NULL;
+	}
+	return err;
+}
+
+static int ae9_xcap_hw_params(struct snd_pcm_substream *substream,
+			      struct snd_pcm_hw_params *params)
+{
+	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
+	int err;
+
+	if (!zxr_dbpro_capture(chip, i))
+		return creative_ae9_xcap_hw_params(substream, params);
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	err = zxr_card_ready(chip);
+	if (!err && zxr_dbpro_retained(chip, i)->bdl)
+		err = -EBUSY;
+	err = err ?: zxr_dbpro_free_dma(chip, substream, i);
+	err = err ?: creative_ae9_xcap_hw_params(substream, params);
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
+}
+
 static int creative_ae9_xcap_hw_free(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int i = ae9_xcap_idx(substream);
-	const struct ae9_xcap *x = &ae9_xcaps[i];
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
+	int err, free_err;
 
 	if (x->signal_pin) {
-		chip->xcap[i].sil_running = false;
+		WRITE_ONCE(chip->xcap[i].sil_running, false);
 		hrtimer_cancel(&chip->xcap[i].sil_timer);
 		cancel_delayed_work_sync(&chip->xcap[i].sense_work);
 	}
-	ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);	/* off the stream */
-	creative_ae9_xcap_bdl_free(chip, i);
-	return snd_pcm_lib_free_pages(substream);
+	if (!zxr_dbpro_capture(chip, i)) {
+		ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);
+		creative_ae9_xcap_bdl_free(chip, i);
+		return snd_pcm_lib_free_pages(substream);
+	}
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	err = zxr_dbpro_free_dma(chip, substream, i);
+	/* Remove frees ALSA before powering down the codec. The CORB can
+	 * still detach the stream during this part of removal.
+	 */
+	if (!err && !creative_ae9_dead(chip) &&
+	    !pci_dev_is_disconnected(chip->pci) && !READ_ONCE(chip->suspended) &&
+	    READ_ONCE(chip->dsp_done) && chip->corb_buf &&
+	    !READ_ONCE(chip->zxr_dbpro_unresponsive) &&
+	    (READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD))) {
+		err = ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);
+		err = err ?: ae9_xcap_verb(chip, x, x->in_pin,
+					   AC_VERB_SET_PIN_WIDGET_CONTROL, 0, NULL);
+		if (!err && i == ZXR_XCAP_LINE_IN)
+			chip->zxr_line_in_prepared = false;
+	}
+	free_err = snd_pcm_lib_free_pages(substream);
+	mutex_unlock(&chip->zxr_mutex);
+	return err ?: free_err;
+}
+
+/*
+ * ZxR DBpro input: wake the second codec's function group and the capture
+ * widgets, then select the pin and unmute its 0 dB input amp. This is
+ * upstream initialise_input() for QUIRK_ZXR_DBPRO (pin 0x11/ADC 0x08 for
+ * the RCA line-in, pin 0x0e/ADC 0x09 for TOSLINK in).
+ */
+static bool ae9_xcap_has_input_amp(struct creative_chip *chip,
+				   const struct ae9_xcap *x, unsigned int nid)
+{
+	u32 caps = 0;
+
+	if (ae9_xcap_verb(chip, x, nid, AC_VERB_PARAMETERS,
+			  AC_PAR_AUDIO_WIDGET_CAP, &caps))
+		return false;
+	return caps != U32_MAX && (caps & AC_WCAP_IN_AMP);
+}
+
+static int ae9_xcap_zxr_setup(struct creative_chip *chip,
+			      const struct ae9_xcap *x)
+{
+	ktime_t deadline = ktime_add_ms(ktime_get(), 2000);
+	bool pin_amp, adc_amp;
+	bool stayed_asleep = false;
+	int err;
+
+	/*
+	 * Presence and wake, per prepare: the DBpro can be absent at probe,
+	 * asleep after resume, or connect later. Returns -ENODEV when it is
+	 * gone, which is what the ALSA prepare path reports to the app.
+	 */
+	err = creative_zxr_dbpro_ready(chip);
+	if (err)
+		return err;
+	if (!(READ_ONCE(chip->codec_ok_mask) & BIT(x->cad)))
+		return -ENODEV;
+	/* Widgets cannot enter D0 while their audio function group sleeps. */
+	err = creative_zxr_wake_dbpro_node(chip, 0x01, deadline, &stayed_asleep);
+	err = err ?: creative_zxr_wake_dbpro_node(chip, x->in_pin, deadline,
+						  &stayed_asleep);
+	err = err ?: creative_zxr_wake_dbpro_node(chip, x->nid, deadline,
+						  &stayed_asleep);
+	if (err) {
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: DBpro input DAC/nid %#x not in D0 (%d)\n",
+				     x->nid, err);
+		return err;
+	}
+	pin_amp = x->in_pin_amp && ae9_xcap_has_input_amp(chip, x, x->in_pin);
+	adc_amp = ae9_xcap_has_input_amp(chip, x, x->nid);
+	err = ae9_xcap_verb(chip, x, x->in_pin,
+			    AC_VERB_SET_PIN_WIDGET_CONTROL,
+			    x->in_pin_amp ? (AC_PINCTL_IN_EN |
+					     AC_PINCTL_VREF_80) :
+					    AC_PINCTL_IN_EN, NULL);
+	if (pin_amp)
+		err = err ?: ae9_xcap_verb(chip, x, x->in_pin,
+				AC_VERB_SET_AMP_GAIN_MUTE,
+				AC_AMP_SET_INPUT | AC_AMP_SET_LEFT |
+				AC_AMP_SET_RIGHT, NULL);
+	/* ADC input amp: 0 dB (step 0x5a) and unmuted, both channels. */
+	if (adc_amp)
+		err = err ?: ae9_xcap_verb(chip, x, x->nid,
+					   AC_VERB_SET_AMP_GAIN_MUTE,
+					   AC_AMP_SET_INPUT | AC_AMP_SET_LEFT |
+					   AC_AMP_SET_RIGHT | 0x5a, NULL);
+	return err;
 }
 
 static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
@@ -3195,14 +3606,14 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	unsigned int i = ae9_xcap_idx(substream);
-	const struct ae9_xcap *x = &ae9_xcaps[i];
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	unsigned int base = x->base;
 	unsigned int period = snd_pcm_lib_period_bytes(substream);
 	unsigned int periods = runtime->periods;
 	dma_addr_t bdl_dma = ALIGN(st->bdl_dma, 128);
 	dma_addr_t addr = runtime->dma_addr;
-	unsigned int k;
+	unsigned int entries, k;
 	u16 format;
 	u32 ctl;
 	int err;
@@ -3210,8 +3621,18 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	if (creative_ae9_dead(chip))	/* the card stopped answering */
 		return -ENODEV;
 
-	if (periods > CREATIVE_CAP_BDL_MAX)
+	if (periods > creative_cap_bdl_max(chip))
 		return -EINVAL;
+	if (ae9_is_zxr(chip)) {
+		err = ae9_xcap_zxr_setup(chip, x);
+		if (err)
+			return err;
+		if (i == ZXR_XCAP_LINE_IN) {
+			err = creative_zxr_line_in_prepare_locked(chip);
+			if (err)
+				return err;
+		}
+	}
 	ae9_wait_hp_upload(chip);
 	/*
 	 * Optical: with no S/PDIF signal the codec sends nothing and the
@@ -3223,8 +3644,10 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	if (x->signal_pin) {
 		u32 sense = 0;
 
-		st->no_signal = ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) == 0 &&
-				!(sense & 0x80000000);
+		err = ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense);
+		if (err && zxr_dbpro_capture(chip, i))
+			return err;
+		st->no_signal = !err && !(sense & 0x80000000);
 		if (st->no_signal) {
 			st->n_nosig++;
 			dev_info_ratelimited(chip->dev,
@@ -3238,16 +3661,26 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	if (err)
 		return err;
 
-	memset(st->bdl, 0, CREATIVE_CAP_BDL_MAX * 16);
-	for (k = 0; k < periods; k++) {
-		__le64 *bdl_addr = st->bdl + k * 16;
-		__le32 *bdl_len = st->bdl + k * 16 + 8;
-		__le32 *bdl_ioc = st->bdl + k * 16 + 12;
+	memset(st->bdl, 0, creative_cap_bdl_max(chip) * 16);
+	if (ae9_is_zxr(chip)) {
+		int n = creative_zxr_bdl_fill(st->bdl, period, periods, addr,
+					      creative_cap_bdl_max(chip));
 
-		*bdl_addr = cpu_to_le64(addr);
-		*bdl_len = cpu_to_le32(period);
-		*bdl_ioc = cpu_to_le32(1);
-		addr += period;
+		if (n < 0)
+			return -EINVAL;
+		entries = n;
+	} else {
+		for (k = 0; k < periods; k++) {
+			__le64 *bdl_addr = st->bdl + k * 16;
+			__le32 *bdl_len = st->bdl + k * 16 + 8;
+			__le32 *bdl_ioc = st->bdl + k * 16 + 12;
+
+			*bdl_addr = cpu_to_le64(addr);
+			*bdl_len = cpu_to_le32(period);
+			*bdl_ioc = cpu_to_le32(1);
+			addr += period;
+		}
+		entries = periods;
 	}
 	wmb();
 
@@ -3258,27 +3691,60 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	wmb();
 	format = creative_ae9_stream_format(runtime->channels, 24, runtime->rate);
 	creative_hda_writel(chip, base + AZX_REG_SD_CBL, period * periods);
-	creative_hda_writew(chip, base + AZX_REG_SD_LVI, periods - 1);
+	creative_hda_writew(chip, base + AZX_REG_SD_LVI, entries - 1);
 	creative_hda_writew(chip, base + AZX_REG_SD_FORMAT, format);
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPL, lower_32_bits(bdl_dma));
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPU, upper_32_bits(bdl_dma));
 	ae9_dma_trace_prep(chip, x->name, base, substream, bdl_dma);
 
-	/* the converter onto the stream: same format, tag, channel 0 */
-	ae9_xcap_verb(chip, x, x->nid, 0x2, format, NULL);
-	ae9_xcap_verb(chip, x, x->nid, 0x706, x->tag << 4, NULL);
+	/* The converter needs the same format, stream tag and channel 0. */
+	err = ae9_xcap_verb(chip, x, x->nid, 0x2, format, NULL);
+	if (zxr_dbpro_capture(chip, i) && err)
+		return err;
+	err = ae9_xcap_verb(chip, x, x->nid, 0x706, x->tag << 4, NULL);
+	if (zxr_dbpro_capture(chip, i) && err)
+		return err;
 	ae9_dbg(chip, "%s prepare: SD_FMT=0x%04x\n", x->name, format);
 	return 0;
+}
+
+static int ae9_xcap_prepare(struct snd_pcm_substream *substream)
+{
+	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	unsigned int i = ae9_xcap_idx(substream);
+	int err;
+
+	if (!zxr_dbpro_capture(chip, i))
+		return creative_ae9_xcap_prepare(substream);
+
+	mutex_lock(&chip->zxr_mutex);
+	zxr_dbpro_set_prepared(chip, i, false);
+	if (i == ZXR_XCAP_LINE_IN)
+		chip->zxr_line_in_prepared = false;
+	err = zxr_card_ready(chip);
+	if (!err && !chip->xcap[i].bdl)
+		err = -EPIPE;
+	if (!err)
+		err = zxr_pcm_fence(chip, ae9_xcap_desc(chip, i)->base);
+	err = err ?: creative_ae9_xcap_prepare(substream);
+	err = err ?: zxr_dbpro_set_prepared(chip, i, true);
+	if (i == ZXR_XCAP_LINE_IN)
+		chip->zxr_line_in_prepared = !err;
+	mutex_unlock(&chip->zxr_mutex);
+	return err;
 }
 
 static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int i = ae9_xcap_idx(substream);
-	const struct ae9_xcap *x = &ae9_xcaps[i];
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	unsigned int base = x->base;
 	bool sil = x->signal_pin && st->no_signal;
+	bool dbpro = zxr_dbpro_capture(chip, i);
+	unsigned long flags;
+	int err;
 
 	if (cmd == SNDRV_PCM_TRIGGER_START && creative_ae9_dead(chip))
 		return -ENODEV;
@@ -3287,13 +3753,29 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (dbpro) {
+			spin_lock_irqsave(&chip->zxr_start_lock, flags);
+			err = zxr_card_ready(chip);
+			if (!err && READ_ONCE(chip->zxr_dbpro_unresponsive))
+				err = -ENODEV;
+			if (!err && !st->dbpro_prepared)
+				err = -EPIPE;
+			if (err) {
+				spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+				return err;
+			}
+		}
 		if (sil) {
 			st->sil_t0 = ktime_get();
 			st->sil_running = true;
 			hrtimer_start(&st->sil_timer, st->sil_period, HRTIMER_MODE_REL_SOFT);
-		} else if (creative_ae9_stream_start(chip, base)) {
-			return -ENODEV;
+		} else {
+			err = creative_ae9_stream_start(chip, base);
 		}
+		if (dbpro)
+			spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+		if (!sil && err)
+			return err;
 		if (x->signal_pin) {
 			st->last_lpib = ~0U;
 			st->last_irqs = READ_ONCE(st->irqs) - 1;
@@ -3346,17 +3828,26 @@ static void ae9_sense_work(struct work_struct *w)
 						 struct ae9_xcap_state, sense_work);
 	struct creative_chip *chip = st->chip;
 	struct snd_pcm_substream *ss = st->substream;
-	const struct ae9_xcap *x = &ae9_xcaps[0];
+	const struct ae9_xcap *x = st->cfg;
 	u32 sense = 0, lpib;
 	bool sig, restart = false;
 
-	if (READ_ONCE(chip->unloading))
+	if (READ_ONCE(chip->unloading) || !x || !x->signal_pin)
 		return;
 	if (!ss || !ss->runtime || ss->runtime->state != SNDRV_PCM_STATE_RUNNING)
 		return;		/* stopped: the next start queues this again */
+	if (ae9_is_zxr(chip) && READ_ONCE(chip->zxr_dbpro_unresponsive)) {
+		snd_pcm_stop_xrun(ss);
+		return;
+	}
 	if (chip->card_gone || chip->card_hung ||
-	    ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) < 0)
+	    ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense) < 0) {
+		if (ae9_is_zxr(chip)) {
+			snd_pcm_stop_xrun(ss);
+			return;
+		}
 		goto again;
+	}
 	sig = sense & 0x80000000;
 	if (st->no_signal && sig) {
 		dev_info(chip->dev, "optical in: signal came in; restarting the recording on it\n");
@@ -3403,8 +3894,11 @@ again:
  */
 void creative_ae9_sense_stop(struct creative_chip *chip)
 {
-	if (chip->xcap[0].sense_work.work.func)
-		cancel_delayed_work_sync(&chip->xcap[0].sense_work);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(chip->xcap); i++)
+		if (chip->xcap[i].sense_work.work.func)
+			cancel_delayed_work_sync(&chip->xcap[i].sense_work);
 }
 
 static snd_pcm_uframes_t
@@ -3412,11 +3906,12 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int i = ae9_xcap_idx(substream);
-	unsigned int base = ae9_xcaps[i].base;
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
+	unsigned int base = x->base;
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	unsigned int pos;
 
-	if (ae9_xcaps[i].signal_pin && st->no_signal) {
+	if (x->signal_pin && st->no_signal) {
 		/* from elapsed time, not whole periods: PipeWire's timer
 		 * scheduling reads the position between periods */
 		u64 ns = ktime_to_ns(ktime_sub(ktime_get(), st->sil_t0));
@@ -3434,9 +3929,9 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 static const struct snd_pcm_ops creative_ae9_xcap_ops = {
 	.open		= creative_ae9_xcap_open,
 	.close		= creative_ae9_xcap_close,
-	.hw_params	= creative_ae9_xcap_hw_params,
+	.hw_params	= ae9_xcap_hw_params,
 	.hw_free	= creative_ae9_xcap_hw_free,
-	.prepare	= creative_ae9_xcap_prepare,
+	.prepare	= ae9_xcap_prepare,
 	.trigger	= creative_ae9_xcap_trigger,
 	.pointer	= creative_ae9_xcap_pointer,
 };
@@ -3444,7 +3939,7 @@ static const struct snd_pcm_ops creative_ae9_xcap_ops = {
 /* Called from the IRQ handler: acknowledge extra input stream i, notify ALSA. */
 void creative_ae9_xcap_irq(struct creative_chip *chip, unsigned int i)
 {
-	unsigned int base = ae9_xcaps[i].base;
+	unsigned int base = ae9_xcap_desc(chip, i)->base;
 	u8 sts = readb(chip->hda_regs + base + AZX_REG_SD_STS);
 	struct snd_pcm_substream *ss;
 
@@ -3460,25 +3955,33 @@ void creative_ae9_xcap_irq(struct creative_chip *chip, unsigned int i)
 
 static void creative_ae9_xcap_pcm_free(struct snd_pcm *pcm)
 {
-	creative_ae9_xcap_bdl_free(pcm->private_data, pcm->device - 1);
+	struct creative_chip *chip = pcm->private_data;
+
+	creative_ae9_xcap_bdl_free(chip,
+		ae9_xcap_idx_for_device(chip, pcm->device));
 }
 
-/* PCM device i+1 for ae9_xcaps[i] */
-static void creative_ae9_xcap_new(struct creative_chip *chip, unsigned int i)
+/* PCM @device for descriptor slot @i. The AE-9 uses i+1; the ZxR passes
+ * its own free device numbers (3 for optical in, 6 for line in). */
+int creative_ae9_xcap_new_device(struct creative_chip *chip, unsigned int i,
+				 unsigned int device)
 {
-	const struct ae9_xcap *x = &ae9_xcaps[i];
+	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
+	size_t buf = ae9_is_zxr(chip) ?
+		     creative_cap_bdl_max(chip) * SZ_4K : CREATIVE_PCM_BUF_MAX;
 	struct snd_pcm *pcm;
 	int ret;
 
-	ret = snd_pcm_new(chip->card, x->name, i + 1, 0, 1, &pcm);
+	ret = snd_pcm_new(chip->card, x->name, device, 0, 1, &pcm);
 	if (ret < 0) {
 		dev_warn(chip->dev, "%s device not added (%d)\n", x->name, ret);
-		return;
+		return ret;
 	}
 	pcm->private_data = chip;
 	ae9_pcm_track(chip, pcm);
 	pcm->private_free = creative_ae9_xcap_pcm_free;
 	chip->xcap[i].chip = chip;
+	chip->xcap[i].cfg = x;
 	if (x->signal_pin) {
 #ifdef AE9_HAVE_HRTIMER_SETUP	/* Makefile: from the kernel's header */
 		hrtimer_setup(&chip->xcap[i].sil_timer, ae9_sil_tick, CLOCK_MONOTONIC,
@@ -3492,8 +3995,15 @@ static void creative_ae9_xcap_new(struct creative_chip *chip, unsigned int i)
 	strscpy(pcm->name, x->name, sizeof(pcm->name));
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &creative_ae9_xcap_ops);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, chip->dev,
-					      ae9_dma_size(chip, CREATIVE_PCM_BUF_MAX),
-					      ae9_dma_size(chip, CREATIVE_PCM_BUF_MAX));
+					      ae9_dma_size(chip, buf),
+					      ae9_dma_size(chip, buf));
+	return 0;
+}
+
+/* PCM device i+1 for ae9_xcaps[i] */
+static void creative_ae9_xcap_new(struct creative_chip *chip, unsigned int i)
+{
+	creative_ae9_xcap_new_device(chip, i, i + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3699,8 +4209,10 @@ int creative_ae9_pcm_init(struct creative_chip *chip)
 	struct snd_pcm *pcm;
 	int ret;
 
-	chip->playback_stream_tag = CREATIVE_PCM_STREAM_TAG;
-	chip->playback_stream_base = CREATIVE_PCM_STREAM_BASE;
+	if (!ae9_is_zxr(chip)) {
+		chip->playback_stream_tag = CREATIVE_PCM_STREAM_TAG;
+		chip->playback_stream_base = CREATIVE_PCM_STREAM_BASE;
+	}
 	if (ae9_has_op(chip, pcm_init))
 		return chip->board->ops->pcm_init(chip);
 
@@ -3782,3 +4294,4 @@ static void creative_ae9_pcm_free(struct snd_pcm *pcm)
 
 /* the AE-7 (experimental): its pcm part, on this file's helpers */
 #include "creative_ae7_pcm.c"
+#include "creative_zxr_pcm.c"

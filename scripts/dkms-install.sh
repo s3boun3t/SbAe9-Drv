@@ -152,8 +152,9 @@ for v in $(registered); do drop "$v"; done
 for d in /usr/src/"$NAME"-*; do if [ -d "$d" ]; then rm -rf "$d"; fi; done	# leftovers
 DEST=/usr/src/$NAME-$VER
 mkdir -p "$DEST"
-# creative_ae7*: the AE-7 (experimental) is part of every build since 0.13.0
-cp "$SRC"/Makefile "$SRC"/creative_ae[79]*.c "$SRC"/creative_ae[79]*.h "$SRC"/ca0132_regs.h "$DEST"/
+# Experimental AE-7 and ZxR sources are included in every build.
+cp "$SRC"/Makefile "$SRC"/creative_ae[79]*.c "$SRC"/creative_ae[79]*.h \
+	"$SRC"/creative_zxr*.c "$SRC"/creative_board_id.c "$SRC"/ca0132_regs.h "$DEST"/
 sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$VER\"/" "$SRC/dkms.conf" > "$DEST/dkms.conf"
 dkms add -m "$NAME" -v "$VER"
 
