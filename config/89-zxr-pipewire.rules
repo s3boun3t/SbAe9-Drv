@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Match the controller only when the standalone driver owns the ZxR.
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0012", ATTRS{subsystem_vendor}=="0x1102", ATTRS{subsystem_device}=="0x0010", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-zxr.conf"
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0012", ATTRS{subsystem_vendor}=="0x1102", ATTRS{subsystem_device}=="0x0033", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-zxr.conf"

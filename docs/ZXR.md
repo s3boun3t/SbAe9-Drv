@@ -1,0 +1,46 @@
+# Experimental Sound Blaster ZxR
+
+The ZxR code is compiled into `snd-hda-codec-creative-ae9`. It is off
+unless the module gets `zxr=<PCI address>` and the selected unbound PCI
+function is handed to the driver before the native HDA driver binds it.
+The supported candidates are PCI `1102:0012`, subsystem `1102:0010` or
+`1102:0033`. Both require the main HDA codec subsystem ID `0x11020033`.
+The ZxR adds no PCI module alias. The AE-7 still uses its own `ae7=` option.
+
+## Source build and boot
+
+Use the source DKMS installer to build this branch. For the default Linux
+firmware path, the ZxR uses `ctefx.bin` from the distribution's
+`linux-firmware` package. For initramfs-tools systems with modular HDA and
+uncompressed audio dependencies, `scripts/zxr-initramfs-addon.sh` can
+package the built `.ko` and the firmware alongside the existing boot image.
+Pass the target kernel release, the base initrd, the built module,
+`/lib/firmware/ctefx.bin`, and an output path to the script. Load the
+resulting addon after the base initrd and set `zxr_acm=<PCI address>` on
+the experimental boot entry. The early probe uses that address for
+`zxr=` and passes through `zxr_d0_wait=0` or `zxr_d0_wait=1` when supplied.
+
+For a source installation using PipeWire, the optional
+`config/89-zxr-pipewire.rules` selects `config/creative-zxr.conf` when the
+ZxR is bound to this driver. Install the rule under the distribution's
+udev rules directory, the profile under the ALSA card profile
+`mixer/profile-sets` directory and the two `creative-zxr-*.conf` paths
+under `mixer/paths`. The ALSA PCMs are also accessible directly.
+
+## Hardware validation
+
+Record the build commit, kernel, PCI and codec subsystem IDs, and whether
+DBpro is present. For each of the following, record what worked, failed,
+or could not be exercised.
+
+- DKMS installation, cold boot, warm reboot and suspend/resume.
+- ACM headphone and front RCA playback at each advertised rate, switching
+  outputs under playback, Direct mode and playback effects.
+- ACM microphone capture, including 48 kHz, simultaneous playback and
+  capture, input effects and What U Hear.
+- DBpro optical playback and capture, line capture and encoded passthrough
+  when a compatible receiver is available.
+
+The earlier ZXR fork tests are evidence for their build. This branch needs
+its own runs on both contributors' cards. The AE-9 and AE-7 regression
+comparison belongs to the upstream card test campaign.

@@ -72,6 +72,12 @@ welcome.
 Model" control (the card's name, for apps), and the driver has a new `ae7`
 option the AE-9 ignores. One Creative card per PC is the supported setup.
 
+## Sound Blaster ZxR (experimental)
+
+The integration branch adds an opt-in ZxR driver based on DarkNikGr's
+ZxR implementation and s3boun3t's capture and recovery fixes. See
+[docs/ZXR.md](docs/ZXR.md) for PCI selection and the validation matrix.
+
 ## 💣 Native DSD64, on by default
 
 **Native DSD. On Linux. On a PCIe sound card.** As far as we can tell,
