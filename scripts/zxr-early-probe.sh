@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Run before udev triggers PCI modaliases in the initramfs.
+# Called with a PCI address by udev, or without arguments by the addon.
 set -f
 
 log()
@@ -11,12 +11,23 @@ log()
 read -r cmdline < /proc/cmdline
 bdf=
 d0_wait=0
+case "$#" in
+	0) opt=zxr_acm ;;
+	1) opt=snd_hda_codec_creative_ae9.zxr ;;
+	*) exit 2 ;;
+esac
 for arg in $cmdline; do
 	case "$arg" in
-		zxr_acm=*) bdf=${arg#zxr_acm=} ;;
-		zxr_d0_wait=0|zxr_d0_wait=1) d0_wait=${arg#*=} ;;
+		"$opt"=*) bdf=${arg#*=} ;;
+		zxr_d0_wait=0|zxr_d0_wait=1)
+			[ "$#" -ne 0 ] || d0_wait=${arg#*=}
+			;;
+		snd_hda_codec_creative_ae9.zxr_d0_wait=0|snd_hda_codec_creative_ae9.zxr_d0_wait=1)
+			[ "$#" -ne 1 ] || d0_wait=${arg#*=}
+			;;
 	esac
 done
+[ "$#" -eq 0 ] || [ "$1" = "$bdf" ] || exit 0
 case "$bdf" in
 	[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
 	*) exit 0 ;;
@@ -56,7 +67,11 @@ fi
 
 clear_override()
 {
-	printf '\n' > "$override" || log "could not clear driver override for $bdf"
+	[ "$(cat "$override" 2>/dev/null)" = "$driver" ] || return 0
+	if ! printf '\n' > "$override"; then
+		log "could not clear driver override for $bdf"
+		return 1
+	fi
 }
 
 trap clear_override EXIT
@@ -68,6 +83,14 @@ fi
 log "starting ZxR probe at $bdf (zxr_d0_wait=$d0_wait)"
 if [ "$loaded" = 1 ]; then
 	printf '%s\n' "$bdf" > /sys/bus/pci/drivers_probe
+elif [ "$#" -eq 1 ]; then
+	# If modules-load registered the driver in the meantime, it might
+	# have missed this override. Reprobe only when that module opted in.
+	if ! /sbin/modprobe --first-time -b "$module" "zxr=$bdf" "zxr_d0_wait=$d0_wait" &&
+	   [ ! -L "$device/driver" ] &&
+	   [ "$(cat "/sys/module/$module/parameters/zxr" 2>/dev/null)" = "$bdf" ]; then
+		printf '%s\n' "$bdf" > /sys/bus/pci/drivers_probe
+	fi
 else
 	modprobe -C /zxr-acm/options.conf -d /zxr-acm "$module" "zxr=$bdf" "zxr_d0_wait=$d0_wait"
 fi
@@ -76,4 +99,12 @@ if [ "${bound##*/}" = "$driver" ]; then
 	log "ZxR driver bound to $bdf"
 else
 	log "ZxR probe failed at $bdf; continuing native boot"
+	# If HDA is already registered, its modalias load alone will not
+	# reprobe this device. Release the override before requesting a probe.
+	if [ "$#" -eq 1 ]; then
+		clear_override || exit 1
+		trap - EXIT
+		[ -L "$device/driver" ] ||
+			printf '%s\n' "$bdf" > /sys/bus/pci/drivers_probe
+	fi
 fi

@@ -58,6 +58,8 @@ install -D -m 644 config/creative-ae9.conf %{buildroot}%{_datadir}/alsa-card-pro
 install -D -m 644 config/89-ae7-pipewire.rules %{buildroot}%{_udevrulesdir}/89-ae7-pipewire.rules
 install -D -m 644 config/creative-ae7.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
 install -D -m 644 config/89-zxr-pipewire.rules %{buildroot}%{_udevrulesdir}/89-zxr-pipewire.rules
+install -D -m 644 config/01-zxr-override.rules %{buildroot}%{_udevrulesdir}/01-zxr-override.rules
+install -D -m 755 scripts/zxr-early-probe.sh %{buildroot}%{_prefix}/lib/udev/zxr-handover
 install -D -m 644 config/creative-zxr.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
 install -d %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths
 install -m 644 config/creative-zxr-output.conf config/creative-zxr-direct.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths/
@@ -111,6 +113,8 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_udevrulesdir}/89-ae9-pipewire.rules
 %{_udevrulesdir}/89-ae7-pipewire.rules
 %{_udevrulesdir}/89-zxr-pipewire.rules
+%{_udevrulesdir}/01-zxr-override.rules
+%{_prefix}/lib/udev/zxr-handover
 %{_modprobedir}/ae9-override.conf
 %{_prefix}/lib/dracut/dracut.conf.d/ae9-omit.conf
 %{_prefix}/lib/modules-load.d/creative-ae9.conf

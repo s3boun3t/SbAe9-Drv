@@ -48,6 +48,8 @@ install -Dm644 "$SRC/config/creative-ae9.conf" "$R/usr/share/alsa-card-profile/m
 install -Dm644 "$SRC/config/89-ae7-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae7-pipewire.rules"
 install -Dm644 "$SRC/config/creative-ae7.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf"
 install -Dm644 "$SRC/config/89-zxr-pipewire.rules" "$R/usr/lib/udev/rules.d/89-zxr-pipewire.rules"
+install -Dm644 "$SRC/config/01-zxr-override.rules" "$R/usr/lib/udev/rules.d/01-zxr-override.rules"
+install -Dm755 "$SRC/scripts/zxr-early-probe.sh" "$R/usr/lib/udev/zxr-handover"
 install -Dm644 "$SRC/config/creative-zxr.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf"
 install -d "$R/usr/share/alsa-card-profile/mixer/paths"
 install -m 644 "$SRC"/config/creative-zxr-{output,direct}.conf "$R/usr/share/alsa-card-profile/mixer/paths/"

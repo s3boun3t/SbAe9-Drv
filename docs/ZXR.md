@@ -11,8 +11,33 @@ The ZxR adds no PCI module alias. The AE-7 still uses its own `ae7=` option.
 
 Use the source DKMS installer or a DKMS package built from this branch.
 For the default Linux firmware path, the ZxR uses `ctefx.bin` from the
-distribution's `linux-firmware` package. For initramfs-tools systems with
-modular HDA, `scripts/zxr-initramfs-addon.sh` can package the built `.ko`
+distribution's `linux-firmware` package.
+
+### udev hand-over
+
+The packages install `01-zxr-override.rules` and its helper. For a source
+installation, place `config/01-zxr-override.rules` in the udev rules
+directory and install `scripts/zxr-early-probe.sh` as the executable
+`/usr/lib/udev/zxr-handover`.
+
+On the boot entry for the experimental driver, pass
+`snd_hda_codec_creative_ae9.zxr=<PCI address>` on the kernel command line.
+The installed module for that kernel must support the `zxr` parameter.
+To carry over an explicit D0 wait, add
+`snd_hda_codec_creative_ae9.zxr_d0_wait=1` on the same entry. Boot entries
+without the slot parameter leave the ZxR to the usual driver selection.
+
+At the PCI add event, the helper attempts the hand-over before udev's
+modalias loader for that device. Another PCI event can still load
+`snd_hda_intel` first. The helper leaves an already-bound card alone.
+This path needs only the base initrd if the card is unbound when the
+helper runs. If the native driver consistently wins the bind at boot,
+use the early-boot addon below.
+
+### Optional early-boot addon
+
+For initramfs-tools systems with modular HDA,
+`scripts/zxr-initramfs-addon.sh` can package the built `.ko`
 and the firmware alongside the existing boot image. The Debian package
 ships the script and its early-probe companion in
 `/usr/share/creative-ae9/zxr/`. If the kernel ships compressed audio
