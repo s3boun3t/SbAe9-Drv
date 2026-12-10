@@ -5643,6 +5643,24 @@ static void creative_ae9_destroy_wq(void *wq)
 	destroy_workqueue(wq);
 }
 
+static void zxr_dma_detach(struct creative_chip *chip)
+{
+	struct pci_dev *pdev = chip->pci;
+
+	mutex_lock(&chip->zxr_mutex);
+	if (pci_dev_is_disconnected(pdev)) {
+		creative_zxr_release_dma(chip);
+	} else if (chip->zxr_retained_firmware.buf) {
+		/* A failed resume may leave the device in D0 with the
+		 * suspended flag set. Retry the reset before unmapping BAR0.
+		 */
+		if (pdev->current_state != PCI_D0 || creative_zxr_hold_reset(chip))
+			dev_err(chip->dev,
+				"ZxR: firmware DMA remains reserved; reset unconfirmed\n");
+	}
+	mutex_unlock(&chip->zxr_mutex);
+}
+
 static int creative_ae9_probe(struct pci_dev *pdev,
 			      const struct pci_device_id *ent)
 {
@@ -5940,6 +5958,8 @@ err_hw:
 		creative_ae9_win_shutdown(chip, "probe failure");
 	else
 		creative_ae9_corb_free(chip);
+	if (ae9_is_zxr(chip))
+		zxr_dma_detach(chip);
 	creative_ae9_stop_works(chip);	/* anything win_shutdown queued */
 	chip->suspended = true;		/* IRQ handler: hands off */
 	return ret;
@@ -6269,11 +6289,8 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	/* Windows' shutdown */
 	if (!chip->suspended)
 		creative_ae9_win_shutdown(chip, "unload");
-	if (ae9_is_zxr(chip) && pci_dev_is_disconnected(pdev)) {
-		mutex_lock(&chip->zxr_mutex);
-		creative_zxr_release_dma(chip);
-		mutex_unlock(&chip->zxr_mutex);
-	}
+	if (ae9_is_zxr(chip))
+		zxr_dma_detach(chip);
 
 	/* and anything win_shutdown's own effect re-sends queued */
 	creative_ae9_stop_works(chip);

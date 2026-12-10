@@ -39,6 +39,12 @@
 #define CREATIVE_PCM_DAC_NID	0x02	/* front DSP DAC */
 #define CREATIVE_PCM_BDL_MAX		32	/* one entry per period */
 #define CREATIVE_PCM_BDL_SIZE		(CREATIVE_PCM_BDL_MAX * 16)
+#define ZXR_PLAYBACK_BDL_MAX		64	/* split periods at 4 KiB boundaries */
+
+static unsigned int creative_playback_bdl_max(const struct creative_chip *chip)
+{
+	return ae9_is_zxr(chip) ? ZXR_PLAYBACK_BDL_MAX : CREATIVE_PCM_BDL_MAX;
+}
 
 /* playback buffer limit (preallocated per substream); also optical out and
  * the extra captures. The mic capture keeps its own 128 KB limit (its open). */
@@ -2110,7 +2116,7 @@ static int creative_ae9_pcm_hw_params(struct snd_pcm_substream *substream,
 		}
 	}
 
-	alloc_size = ae9_dma_size(chip, CREATIVE_PCM_BDL_SIZE + 128);
+	alloc_size = ae9_dma_size(chip, creative_playback_bdl_max(chip) * 16 + 128);
 	chip->playback_bdl_raw = dma_alloc_coherent(chip->dev, alloc_size,
 						    &chip->playback_bdl_dma,
 						    GFP_KERNEL);
@@ -2547,7 +2553,7 @@ static int creative_ae9_opt_hw_params(struct snd_pcm_substream *substream,
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
-	alloc_size = ae9_dma_size(chip, CREATIVE_PCM_BDL_SIZE + 128);
+	alloc_size = ae9_dma_size(chip, creative_playback_bdl_max(chip) * 16 + 128);
 	chip->opt_bdl_raw = dma_alloc_coherent(chip->dev, alloc_size,
 					       &chip->opt_bdl_dma, GFP_KERNEL);
 	if (!chip->opt_bdl_raw) {

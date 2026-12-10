@@ -2636,6 +2636,22 @@ struct ae9_dma_engine {
 	unsigned char stream_tag;
 };
 
+/* Called after a confirmed controller reset or PCI disconnection. */
+void creative_zxr_release_firmware_dma(struct creative_chip *chip)
+{
+	struct zxr_firmware_dma *held = &chip->zxr_retained_firmware;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	if (!held->buf)
+		return;
+
+	dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
+			  held->buf, held->buf_dma);
+	dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES),
+			  held->bdl, held->bdl_dma);
+	*held = (struct zxr_firmware_dma) {};
+}
+
 /* Reset the download stream (read position back to 0) and reprogram it,
  * the same register steps as dma_prepare(). The reset not confirmed
  * (creative_ae9_sd_reset(), logged): an error, nothing programmed. */
@@ -2771,6 +2787,17 @@ static int dma_cleanup(struct ae9_dma_engine *dma)
 		keep_buffers = stop_err != 0;
 	}
 	if (keep_buffers) {
+		if (ae9_is_zxr(chip)) {
+			lockdep_assert_held(&chip->zxr_mutex);
+			chip->zxr_retained_firmware = (struct zxr_firmware_dma) {
+				.buf = dma->buf, .buf_dma = dma->buf_dma,
+				.bdl = dma->bdl, .bdl_dma = dma->bdl_dma,
+			};
+			dev_warn(chip->dev,
+				 "ZxR: retaining firmware DMA until controller reset\n");
+			dma->buf = dma->bdl = NULL;
+			return err;
+		}
 		dev_warn(chip->dev, "dspxfr: the download stream's buffers are kept, not freed (%d kept)\n",
 			 atomic_inc_return(&chip->bdl_leaks));
 		creative_ae9_health_notify(chip);
@@ -3035,6 +3062,12 @@ static int dspxfr_image_chan(struct creative_chip *chip,
 	unsigned short hda_format;
 	unsigned int response, port_map_mask = 0;
 	int status, cleanup_status;
+
+	if (ae9_is_zxr(chip)) {
+		lockdep_assert_held(&chip->zxr_mutex);
+		if (chip->zxr_retained_firmware.buf)
+			return -EBUSY;
+	}
 
 	memset(&dma, 0, sizeof(dma));
 	dma.chip = chip;

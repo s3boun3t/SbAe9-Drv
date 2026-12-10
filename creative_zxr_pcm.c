@@ -28,7 +28,6 @@
  * 128-byte aligned; with the frame size this also keeps every split entry
  * aligned for the DSP slots.
  */
-#define ZXR_PLAYBACK_BDL_MAX	64
 #define ZXR_BDL_ENTRY_BYTES	SZ_4K
 #define ZXR_PERIOD_BYTES_MIN	256
 #define ZXR_PERIOD_BYTES_STEP	128
@@ -492,6 +491,7 @@ void creative_zxr_release_dma(struct creative_chip *chip)
 	unsigned int i;
 
 	lockdep_assert_held(&chip->zxr_mutex);
+	creative_zxr_release_firmware_dma(chip);
 	for (i = 0; i < ARRAY_SIZE(chip->zxr_retained); i++) {
 		struct zxr_retained_dma *held = &chip->zxr_retained[i];
 
@@ -591,7 +591,8 @@ static unsigned int zxr_bdl_entries(unsigned int period, unsigned int periods,
 static unsigned int zxr_bdl_max(struct snd_pcm_substream *substream)
 {
 	return substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
-	       ZXR_PLAYBACK_BDL_MAX : CREATIVE_CAP_BDL_MAX;
+	       creative_playback_bdl_max(snd_pcm_substream_chip(substream)) :
+	       CREATIVE_CAP_BDL_MAX;
 }
 
 static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,

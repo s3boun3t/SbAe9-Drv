@@ -125,6 +125,11 @@ struct zxr_retained_dma {
 	size_t size;
 };
 
+struct zxr_firmware_dma {
+	void *buf, *bdl;
+	dma_addr_t buf_dma, bdl_dma;
+};
+
 enum zxr_infx_control {
 	ZXR_INFX_MASTER,
 	ZXR_INFX_NR,
@@ -741,6 +746,7 @@ struct creative_chip {
 	struct mutex		zxr_mutex;
 	spinlock_t		zxr_start_lock; /* PCM START versus route changes */
 	struct zxr_retained_dma	zxr_retained[ZXR_PCM_COUNT];
+	struct zxr_firmware_dma	zxr_retained_firmware;
 	bool			zxr_in_reset; /* confirmed GCTL reset; under zxr_mutex */
 	bool			zxr_codec_valid;
 	bool			zxr_streams_touched;
@@ -831,6 +837,7 @@ bool creative_zxr_winfw_abi(const struct creative_chip *chip);
 int creative_zxr_pcm_init(struct creative_chip *chip);
 int creative_zxr_hold_reset(struct creative_chip *chip);
 void creative_zxr_release_dma(struct creative_chip *chip);
+void creative_zxr_release_firmware_dma(struct creative_chip *chip);
 int creative_zxr_wake_dbpro_node(struct creative_chip *chip, u8 nid,
 				ktime_t deadline, bool *stayed_asleep);
 int creative_zxr_dbpro_ready(struct creative_chip *chip);
