@@ -5,6 +5,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/iopoll.h>
+#include <linux/sizes.h>
 #include <sound/hda_verbs.h>
 #include "ca0132_regs.h"
 
@@ -857,10 +858,8 @@ DEFINE_SHOW_ATTRIBUTE(zxr_playback_stream_format);
 /*
  * debugfs "cmd": send a read-only HDA verb and keep the response for the
  * next read of the file. Unlike the AE-9's cmd there are no register or
- * verb writes here: only GET verbs/parameters and BAR reads are accepted,
- * so a mistyped command cannot disturb audio. CAD is limited to the ZxR's
- * two codecs, NID to 0..0xff, and the verb must be a 4-bit GET
- * (stream format / amp gain) or a 12-bit GET/parameter.
+ * verb writes here: only selected standard HDA queries and BAR reads
+ * are accepted. Vendor verbs share the HDA command space.
  *
  *   echo 'verb 112f0900' > cmd     one raw verb (hex, CAD/NID included)
  *   echo 'r 1 0x12 0xf09 0' > cmd  CAD NID verb [payload]
@@ -870,16 +869,50 @@ DEFINE_SHOW_ATTRIBUTE(zxr_playback_stream_format);
  */
 static bool zxr_dbg_read_verb(u32 v)
 {
+	unsigned int cad = v >> 28;
+	unsigned int nid = (v >> 20) & 0xff;
 	u16 verb = (v >> 8) & 0xfff;
 
-	/* 4-bit GET_STREAM_FORMAT (0) and GET_AMP_GAIN_MUTE (1) */
-	if (verb == 0x000 || verb == 0x001)
-		return true;
-	/* 0xa00..0xdff: GET stream format, amp, proc coefficient/index */
-	if (verb >= 0xa00 && verb <= 0xdff)
-		return true;
-	/* 0xf00..0xfff: parameters and all GET_* verbs */
-	return verb >= 0xf00;
+	if (cad != ZXR_MAIN_CAD && cad != ZXR_DBPRO_CAD)
+		return false;
+	/* Accept direct NIDs only. Standard queries can have vendor
+	 * meanings on the two CA0132 control widgets.
+	 */
+	if (nid > 0x7f || nid == WIDGET_CHIP_CTRL || nid == WIDGET_DSP_CTRL)
+		return false;
+
+	/* GET_AMP_GAIN_MUTE encodes the amp selection in a 16-bit payload. */
+	if ((verb & 0xf00) == AC_VERB_GET_AMP_GAIN_MUTE)
+		return !(v & (0xfff & ~AC_AMP_GET_INDEX));
+
+	switch (verb) {
+	case AC_VERB_PARAMETERS:
+	case AC_VERB_GET_CONNECT_LIST:
+		return true;	/* index in the payload */
+	case AC_VERB_GET_STREAM_FORMAT:
+	case AC_VERB_GET_CONNECT_SEL:
+	case AC_VERB_GET_POWER_STATE:
+	case AC_VERB_GET_CONV:
+	case AC_VERB_GET_PIN_WIDGET_CONTROL:
+	case AC_VERB_GET_UNSOLICITED_RESPONSE:
+	case AC_VERB_GET_PIN_SENSE:
+	case AC_VERB_GET_EAPD_BTLENABLE:
+	case AC_VERB_GET_DIGI_CONVERT_1:
+	case AC_VERB_GET_CONFIG_DEFAULT:
+	case AC_VERB_GET_SUBSYSTEM_ID:
+	case AC_VERB_GET_CVT_CHAN_COUNT:
+		return !(v & 0xff);
+	default:
+		return false;
+	}
+}
+
+static bool zxr_dbg_accessible(struct creative_chip *chip)
+{
+	lockdep_assert_held(&chip->zxr_mutex);
+	return chip->hda_regs && !READ_ONCE(chip->suspended) &&
+	       !READ_ONCE(chip->unloading) &&
+	       !pci_dev_is_disconnected(chip->pci) && !creative_ae9_dead(chip);
 }
 
 static ssize_t zxr_dbg_cmd_write(struct file *f, const char __user *ubuf,
@@ -902,39 +935,36 @@ static ssize_t zxr_dbg_cmd_write(struct file *f, const char __user *ubuf,
 	if (!strncmp(buf, "verb ", 5)) {
 		if (kstrtou32(strim(buf + 5), 16, &v))
 			return -EINVAL;
-		cad = (v >> 28) & 0xf;
-		nid = (v >> 20) & 0xff;
-		if ((cad != ZXR_MAIN_CAD && cad != ZXR_DBPRO_CAD) ||
-		    !zxr_dbg_read_verb(v))
-			return -EINVAL;
 	} else if (!strncmp(buf, "r ", 2)) {
 		n = sscanf(buf + 2, "%x %x %x %x", &cad, &nid, &vid, &payload);
-		if (n < 3 || cad < ZXR_MAIN_CAD || cad > ZXR_DBPRO_CAD ||
-		    nid > 0xff || vid > 0xfff ||
-		    (vid <= 0xf ? payload > 0xffff : payload > 0xff))
+		if (n < 3 || cad > 0xf || nid > 0x7f || vid > 0xfff)
 			return -EINVAL;
+		if (vid == AC_VERB_GET_AMP_GAIN_MUTE) {
+			if (payload & ~(AC_AMP_GET_OUTPUT | AC_AMP_GET_LEFT |
+					AC_AMP_GET_INDEX))
+				return -EINVAL;
+		} else if (payload > 0xff) {
+			return -EINVAL;
+		}
 		v = creative_ae9_verb(cad, nid, vid, payload);
-		if (!zxr_dbg_read_verb(v))
-			return -EINVAL;
 	} else if (!strncmp(buf, "params ", 7)) {
 		n = sscanf(buf + 7, "%x %x %x", &cad, &nid, &payload);
-		if (n != 3 || cad < ZXR_MAIN_CAD || cad > ZXR_DBPRO_CAD ||
-		    nid > 0xff || payload > 0xff)
+		if (n != 3 || cad > 0xf || nid > 0x7f || payload > 0xff)
 			return -EINVAL;
 		v = creative_ae9_verb(cad, nid, AC_VERB_PARAMETERS, payload);
 	} else if (!strncmp(buf, "r0 ", 3) || !strncmp(buf, "r2 ", 3)) {
 		bool bar2 = buf[1] == '2';
+		resource_size_t size;
 		unsigned int off;
 
-		if (sscanf(buf + 3, "%x", &off) != 1 || off >= 0x4000)
+		size = min_t(resource_size_t, SZ_16K,
+			     pci_resource_len(chip->pci, bar2 ? 2 : 0));
+		if (kstrtouint(strim(buf + 3), 16, &off) ||
+		    !IS_ALIGNED(off, sizeof(u32)) ||
+		    off > size || size - off < sizeof(u32))
 			return -EINVAL;
 		mutex_lock(&chip->zxr_mutex);
-		if (READ_ONCE(chip->suspended) || READ_ONCE(chip->unloading) ||
-		    pci_dev_is_disconnected(chip->pci) || creative_ae9_dead(chip)) {
-			mutex_unlock(&chip->zxr_mutex);
-			return -ENODEV;
-		}
-		if (bar2 && !chip->ext_regs) {
+		if (!zxr_dbg_accessible(chip) || (bar2 && !chip->ext_regs)) {
 			mutex_unlock(&chip->zxr_mutex);
 			return -ENODEV;
 		}
@@ -948,10 +978,10 @@ static ssize_t zxr_dbg_cmd_write(struct file *f, const char __user *ubuf,
 		return -EINVAL;
 	}
 
+	if (!zxr_dbg_read_verb(v))
+		return -EINVAL;
 	mutex_lock(&chip->zxr_mutex);
-	if (!chip->corb_buf || READ_ONCE(chip->suspended) ||
-	    READ_ONCE(chip->unloading) || pci_dev_is_disconnected(chip->pci) ||
-	    creative_ae9_dead(chip)) {
+	if (!chip->corb_buf || !zxr_dbg_accessible(chip)) {
 		mutex_unlock(&chip->zxr_mutex);
 		return -ENODEV;
 	}
@@ -966,11 +996,14 @@ static ssize_t zxr_dbg_cmd_read(struct file *f, char __user *ubuf,
 				size_t len, loff_t *ppos)
 {
 	struct creative_chip *chip = file_inode(f)->i_private;
+	char result[sizeof(chip->dbg_result)];
 
 	if (!chip)
 		return -ENODEV;
-	return simple_read_from_buffer(ubuf, len, ppos,
-				       chip->dbg_result, strlen(chip->dbg_result));
+	mutex_lock(&chip->zxr_mutex);
+	strscpy(result, chip->dbg_result, sizeof(result));
+	mutex_unlock(&chip->zxr_mutex);
+	return simple_read_from_buffer(ubuf, len, ppos, result, strlen(result));
 }
 
 static const struct file_operations zxr_dbg_cmd_fops = {
@@ -1055,17 +1088,9 @@ static int zxr_dbg_state_show(struct seq_file *m, void *unused)
 
 	if (!chip)
 		return -ENODEV;
-	gcap = creative_hda_readw(chip, AZX_REG_GCAP);
-	statests = creative_hda_readw(chip, AZX_REG_STATESTS);
 
 	mutex_lock(&chip->zxr_mutex);
 	seq_printf(m, "driver %s, ZxR\n", CREATIVE_AE9_DRV_VERSION);
-	seq_printf(m, "codecs: STATESTS 0x%04x, mask 0x%x, identified 0x%x\n",
-		   statests, READ_ONCE(chip->codec_mask),
-		   READ_ONCE(chip->codec_ok_mask));
-	seq_printf(m, "GCAP 0x%04x, input descriptors %u, playback base 0x%x\n",
-		   gcap, FIELD_GET(AZX_GCAP_ISS, gcap),
-		   chip->playback_stream_base);
 	seq_printf(m, "state: %s%s%s, output %s%s, pb fmt 0x%04x nid 0x%02x, cap fmt 0x%04x, WUH fmt 0x%04x\n",
 		   READ_ONCE(chip->suspended) ? "suspended" :
 		   READ_ONCE(chip->dsp_done) ? "up" : "down",
@@ -1086,6 +1111,20 @@ static int zxr_dbg_state_show(struct seq_file *m, void *unused)
 		   chip->xcap[ZXR_XCAP_OPTICAL_IN].substream ? "open" : "-",
 		   chip->xcap[ZXR_XCAP_LINE_IN].substream ? "open" : "-");
 
+	if (!zxr_dbg_accessible(chip)) {
+		seq_puts(m, "registers and codec state: unavailable\n");
+		goto out;
+	}
+
+	gcap = creative_hda_readw(chip, AZX_REG_GCAP);
+	statests = creative_hda_readw(chip, AZX_REG_STATESTS);
+	seq_printf(m, "codecs: STATESTS 0x%04x, mask 0x%x, identified 0x%x\n",
+		   statests, READ_ONCE(chip->codec_mask),
+		   READ_ONCE(chip->codec_ok_mask));
+	seq_printf(m, "GCAP 0x%04x, input descriptors %u, playback base 0x%x\n",
+		   gcap, FIELD_GET(AZX_GCAP_ISS, gcap),
+		   chip->playback_stream_base);
+
 	seq_puts(m, "streams (SD registers):\n");
 	zxr_dbg_sd(m, chip, chip->playback_stream_base, "playback");
 	zxr_dbg_sd(m, chip, CREATIVE_CAP_STREAM_BASE, "mic capture");
@@ -1098,8 +1137,7 @@ static int zxr_dbg_state_show(struct seq_file *m, void *unused)
 	if (CREATIVE_CAP_STREAM_BASE + 0x60 < chip->playback_stream_base)
 		zxr_dbg_sd(m, chip, CREATIVE_CAP_STREAM_BASE + 0x60, "line in");
 
-	if (READ_ONCE(chip->suspended) || chip->card_gone || chip->card_hung ||
-	    !chip->corb_buf) {
+	if (!chip->corb_buf || !zxr_dbg_accessible(chip)) {
 		seq_puts(m, "codec state: not readable now (suspended, gone or not up)\n");
 		goto out;
 	}
