@@ -150,9 +150,16 @@ has the groundwork for two, not tested together yet).
 
 Without this PipeWire only gives the card its stereo fallback profiles. The
 profile set adds "Analog Stereo Duplex" (the default) and "Analog Surround
-5.1 Output":
+5.1 Output". On Linux Mint, choose Speakers (the card's RCA outputs) or
+Headphones (the ACM) in the sound settings when using a stereo profile.
+The 5.1 profile offers the speaker route only. The two routes share the
+analog PCM and select the driver's "Head Unit Output" control. When
+"Line Out Virtualization" is active, the driver can send the headphone
+signal to the RCA outputs for virtual surround.
 
 ```sh
+sudo cp config/creative-ae9-speakers.conf config/creative-ae9-headphones.conf \
+  /usr/share/alsa-card-profile/mixer/paths/
 sudo cp config/creative-ae9.conf /usr/share/alsa-card-profile/mixer/profile-sets/
 sudo cp config/89-ae9-pipewire.rules /etc/udev/rules.d/
 ```

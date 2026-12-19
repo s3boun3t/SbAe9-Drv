@@ -62,6 +62,7 @@ install -D -m 644 config/01-zxr-override.rules %{buildroot}%{_udevrulesdir}/01-z
 install -D -m 755 scripts/zxr-early-probe.sh %{buildroot}%{_prefix}/lib/udev/zxr-handover
 install -D -m 644 config/creative-zxr.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
 install -d %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths
+install -m 644 config/creative-ae9-speakers.conf config/creative-ae9-headphones.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths/
 install -m 644 config/creative-zxr-output.conf config/creative-zxr-direct.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths/
 install -D -m 644 config/61-zxr-names.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/61-zxr-names.conf
 install -D -m 644 config/ae7/00-ae7-override.rules %{buildroot}%{_datadir}/%{name}/ae7/00-ae7-override.rules
@@ -121,6 +122,8 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+%{_datadir}/alsa-card-profile/mixer/paths/creative-ae9-speakers.conf
+%{_datadir}/alsa-card-profile/mixer/paths/creative-ae9-headphones.conf
 %{_datadir}/alsa-card-profile/mixer/paths/creative-zxr-output.conf
 %{_datadir}/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
 %dir %{_datadir}/wireplumber

@@ -74,6 +74,8 @@ FILES=(
     /etc/modules-load.d/creative-ae9.conf
     /etc/udev/rules.d/89-ae9-pipewire.rules
     /usr/share/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-ae9-speakers.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-ae9-headphones.conf
     /etc/modprobe.d/ae9-surround.conf
     # the Sound Blaster AE-7 (experimental): the opt-in ae9-ae7-enable makes
     # and the AE-7's PipeWire files (a source install's copies)

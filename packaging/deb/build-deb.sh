@@ -52,7 +52,8 @@ install -Dm644 "$SRC/config/01-zxr-override.rules" "$R/usr/lib/udev/rules.d/01-z
 install -Dm755 "$SRC/scripts/zxr-early-probe.sh" "$R/usr/lib/udev/zxr-handover"
 install -Dm644 "$SRC/config/creative-zxr.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf"
 install -d "$R/usr/share/alsa-card-profile/mixer/paths"
-install -m 644 "$SRC"/config/creative-zxr-{output,direct}.conf "$R/usr/share/alsa-card-profile/mixer/paths/"
+install -m 644 "$SRC"/config/creative-ae9-{speakers,headphones}.conf \
+	"$SRC"/config/creative-zxr-{output,direct}.conf "$R/usr/share/alsa-card-profile/mixer/paths/"
 install -Dm644 "$SRC/config/61-zxr-names.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf"
 install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$R/usr/share/creative-ae9/ae7/00-ae7-override.rules"
 install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$R/usr/share/creative-ae9/ae7/ae7-override.conf"
