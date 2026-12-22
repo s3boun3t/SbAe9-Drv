@@ -3013,7 +3013,7 @@ static int creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
 		  .info = ae9_iec958_info, .get = ae9_iec958_mask_get },
 	};
 	struct snd_kcontrol *added[ARRAY_SIZE(kn)];
-	unsigned int i;
+	unsigned int i, nr_added = 0;
 
 	for (i = 0; i < ARRAY_SIZE(kn); i++) {
 		struct snd_kcontrol *ctl = snd_ctl_new1(&kn[i], chip);
@@ -3022,13 +3022,13 @@ static int creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
 		if (err < 0) {
 			dev_warn(chip->dev, "optical: %s not added\n", kn[i].name);
 			if (ae9_is_zxr(chip)) {
-				while (i)
-					snd_ctl_remove(chip->card, added[--i]);
+				while (nr_added)
+					snd_ctl_remove(chip->card, added[--nr_added]);
 				return err;
 			}
 			continue;
 		}
-		added[i] = ctl;
+		added[nr_added++] = ctl;
 	}
 	return 0;
 }
