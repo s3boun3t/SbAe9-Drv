@@ -8,10 +8,10 @@
 %global debug_package %{nil}
 %global kmod_name creative-ae9
 %global srcname SbAe9-Drv
-%global drvversion 0.15.0-zxr4
+%global drvversion 0.15.0-zxr5
 
 Name:           %{kmod_name}-kmod
-Version:        0.15.0~zxr4
+Version:        0.15.0~zxr5
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later

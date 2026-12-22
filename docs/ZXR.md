@@ -10,10 +10,10 @@ options.
 
 ## Source build and boot
 
-The review candidate uses module version `0.15.0-zxr4`. RPM specs expect
-the local archive `SbAe9-Drv-0.15.0-zxr4.tar.gz` with that directory
+The review candidate uses module version `0.15.0-zxr5`. RPM specs expect
+the local archive `SbAe9-Drv-0.15.0-zxr5.tar.gz` with that directory
 prefix, generated from the exact integration commit. Its RPM version
-`0.15.0~zxr4` and Debian version `0.15.0~zxr4` sort before the upstream
+`0.15.0~zxr5` and Debian version `0.15.0~zxr5` sort before the upstream
 release; the DKMS module version follows the C definition. RPM builds
 need verification on the target distributions. The temporary boot addon
 is the procedure for qualification.
