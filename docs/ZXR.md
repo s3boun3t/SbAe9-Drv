@@ -10,10 +10,10 @@ options.
 
 ## Source build and boot
 
-The review candidate uses module version `0.15.0-zxr3`. RPM specs expect
-the local archive `SbAe9-Drv-0.15.0-zxr3.tar.gz` with that directory
+The review candidate uses module version `0.15.0-zxr4`. RPM specs expect
+the local archive `SbAe9-Drv-0.15.0-zxr4.tar.gz` with that directory
 prefix, generated from the exact integration commit. Its RPM version
-`0.15.0~zxr3` and Debian version `0.15.0~zxr3` sort before the upstream
+`0.15.0~zxr4` and Debian version `0.15.0~zxr4` sort before the upstream
 release; the DKMS module version follows the C definition. RPM builds
 need verification on the target distributions. The temporary boot addon
 is the procedure for qualification.
@@ -57,9 +57,14 @@ Pass the target kernel release, the base initrd, the built module,
 resulting addon after the base initrd on an experimental boot entry and set `zxr_acm=<PCI address>` on
 the experimental boot entry. The early probe uses that address for
 `zxr=` and passes through `zxr_d0_wait=0` or `zxr_d0_wait=1` when supplied.
-To return to the native driver, boot the original entry without the addon
-and without either ZxR slot option. The hand-over helper clears its own
-PCI override.
+The hand-over helper retains the PCI override even if probe fails.
+Check the bound function's read-only `dma_state` attribute: only
+`active` indicates a usable probe. A retained or faulted binding, or an
+unbound function with the override set, must be left alone for recovery.
+To return to the native driver, shut down and power off completely, then
+boot the original entry without the addon and without either ZxR slot
+option. Never clear the override or force an unbind on an unconfirmed
+DMA fence. Follow the common detachment procedure for an ordinary unload.
 
 The packages install the ZxR PipeWire profile and short labels. For a
 source installation, `config/89-zxr-pipewire.rules` selects

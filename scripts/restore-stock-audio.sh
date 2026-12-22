@@ -191,6 +191,19 @@ for d in /sys/bus/pci/devices/*; do
     fi
 done
 
+# ZxR early hand-over leaves the override set. All bound owners have
+# been quiesced and the module successfully unloaded before this point.
+for d in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] &&
+       [ "$(cat "$d/device" 2>/dev/null)" = 0x0012 ] &&
+       [ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] &&
+       { [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0010 ] ||
+         [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0033 ]; } &&
+       [ "$(cat "$d/driver_override" 2>/dev/null)" = "$MOD" ]; then
+        echo > "$d/driver_override" && echo "  ZxR at ${d##*/}: driver_override cleared"
+    fi
+done
+
 echo "[3/4] depmod + initramfs..."
 depmod -a "$KERNEL"
 # the distribution's own tool (Debian, Ubuntu, Mint: update-initramfs; Arch:

@@ -2240,6 +2240,9 @@ int creative_zxr_hold_reset(struct creative_chip *chip)
 				 !(ctl & AZX_GCTL_RESET), 1000, 20000);
 	if (!err && !ae9_pci_pending_clear(chip->pci))
 		err = -ETIMEDOUT;
+	if (!err && READ_ONCE(chip->dma_fault) &&
+	    !creative_ae9_dma_contain(chip))
+		err = -ETIMEDOUT;
 	chip->zxr_in_reset = !err;
 	if (!err)
 		creative_ae9_release_retained_dma(chip);
@@ -2280,7 +2283,13 @@ static int zxr_hda_start(struct creative_chip *chip)
 	creative_hda_writew(chip, AZX_REG_STATESTS, chip->codec_mask);
 	dev_info(chip->dev, "ZxR: GCAP %#06x, STATESTS %#06x, output SD base %#x\n",
 		 gcap, statests, chip->playback_stream_base);
+	if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading))
+		return -EIO;
 	pci_set_master(chip->pci);
+	if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading)) {
+		creative_ae9_dma_contain(chip);
+		return -EIO;
+	}
 	err = creative_ae9_corb_init(chip);
 	if (err)
 		return err;
@@ -2292,7 +2301,7 @@ static int zxr_bringup(struct creative_chip *chip)
 	int err, clock_err = 0;
 
 	mutex_lock(&chip->zxr_mutex);
-	if (READ_ONCE(chip->dma_fault)) {
+	if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading)) {
 		err = -EIO;
 		goto out;
 	}
@@ -2458,7 +2467,7 @@ out:
 
 static void zxr_shutdown(struct creative_chip *chip, const char *why)
 {
-	bool codec_io, was_valid, was_high;
+	bool codec_io, was_valid, was_high, contained;
 	unsigned int i;
 	int err = 0, mic_err, gain_err, mon_err;
 
@@ -2540,13 +2549,16 @@ static void zxr_shutdown(struct creative_chip *chip, const char *why)
 	if (chip->corb_buf)
 		creative_ae9_corb_free(chip);
 	err = creative_zxr_hold_reset(chip);
-	pci_clear_master(chip->pci);
-	if (err) {
-		if (!pci_dev_is_disconnected(chip->pci))
-			creative_ae9_dma_fault(chip);
+	contained = creative_ae9_dma_contain(chip);
+	if (err)
 		dev_warn(chip->dev, "ZxR: controller reset timed out (%d)\n", err);
+	if ((err || !contained) && !pci_dev_is_disconnected(chip->pci)) {
+		chip->zxr_in_reset = false;
+		creative_ae9_dma_fault(chip);
 	}
-	dev_info(chip->dev, "ZxR: %s, bus mastering disabled\n", why);
+	dev_info(chip->dev, "ZxR: %s, reset %s, PCI containment %s\n",
+		 why, err ? "unconfirmed" : "confirmed",
+		 contained ? "confirmed" : "unconfirmed");
 	mutex_unlock(&chip->zxr_mutex);
 	if (chip->zxr_dbpro_work.func)
 		flush_work(&chip->zxr_dbpro_work);

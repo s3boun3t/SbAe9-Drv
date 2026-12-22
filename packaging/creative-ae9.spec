@@ -4,10 +4,10 @@
 # boot (instead of snd_hda_intel), PipeWire profiles, the firmware helper and
 # the dump script. Pulls in the akmod.
 %global srcname SbAe9-Drv
-%global drvversion 0.15.0-zxr3
+%global drvversion 0.15.0-zxr4
 
 Name:           creative-ae9
-Version:        0.15.0~zxr3
+Version:        0.15.0~zxr4
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later

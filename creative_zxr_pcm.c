@@ -421,8 +421,8 @@ static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base)
 	if (zxr_stop_sd(chip, base))
 		return 0;
 	creative_ae9_dma_fault(chip);
-	pci_clear_master(chip->pci);
-	dev_err(chip->dev, "ZxR: SD %#x did not stop; bus mastering disabled\n",
+	creative_ae9_dma_contain(chip);
+	dev_err(chip->dev, "ZxR: SD %#x did not stop; attempting controller reset\n",
 		base);
 	/* A confirmed controller reset fences all stream descriptors. */
 	return creative_zxr_hold_reset(chip) ? -ETIMEDOUT : -EIO;
