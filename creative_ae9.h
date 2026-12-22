@@ -203,6 +203,7 @@ struct creative_chip {
 	bool			dma_dumped;	/* stream DMA dumped at the first command timeout */
 	bool			card_hung;	/* on the bus, but the codecs stopped
 						 * answering commands (corb.c) */
+	bool			suspend_dma_stopped; /* all engines stopped before suspend */
 	bool			rings_stopped;	/* both command engines confirmed stopped */
 	bool			dma_fault;	/* unconfirmed DMA stop, latched until detach */
 	unsigned int		corb_to_run;	/* verb timeouts in a row */

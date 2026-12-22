@@ -7095,6 +7095,7 @@ static int creative_ae9_suspend(struct device *dev)
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 		return -EIO;
 	}
+	WRITE_ONCE(chip->suspend_dma_stopped, true);
 	/* GPIO back to its cold power-on value (speakers mode leaves 0x103,
 	 * headphones 0x003); in case the card keeps it through the sleep */
 	creative_ae9_log_state(chip, "at suspend");
@@ -7115,6 +7116,7 @@ static void creative_ae9_resume_work(struct work_struct *work)
 	unsigned long flags;
 	int ret = -EIO;
 
+	WRITE_ONCE(chip->suspend_dma_stopped, false);
 	chip->dac_start_key = 0;	/* the card lost power */
 	chip->spdif_tx_used = false;	/* so the S/PDIF transmitter is at its cold words */
 	chip->spdif_out_sent = 0;	/* and the boot replay reset 0x05 */
