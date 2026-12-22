@@ -215,6 +215,8 @@ static void creative_ae9_corb_release(struct creative_chip *c);
              "ae9_dma_owner_unpin","ae9_dma_owner_drop","ae9_dma_owner_init",
              "ae9_dma_quarantine_probe","ae9_dma_pci_notify","ae9_dma_fence",
              "ae9_dma_detach","ae9_dma_park_owner"]
+    if "static void ae9_dma_reassert_override(" in core:
+        names.insert(names.index("ae9_dma_owner_unpin"), "ae9_dma_reassert_override")
     actual = function(dsp, "creative_ae9_release_transfer") + "\n"
     actual += function(pcm, "ae9_release_pcm_and_transfers") + "\n"
     actual += function(pcm, "creative_ae9_release_dma_owner") + "\n"
@@ -302,9 +304,15 @@ int main(void) {
     /* A translated owner cannot be freed using a stale DMA context.
      * Even a later physical disconnect must not call dma_free. */
     p=device(&bus,true);c=(struct creative_chip){.pci=&p,.dev=&p.dev};
+    p.dev.override=CREATIVE_AE9_DRV_NAME;
     assert(!ae9_dma_owner_init(&c));populate(c.dma_owner,40);
+    /* A lost pre-probe override must be restored by a failed remove. */
+    p.dev.override=NULL;
     simulate_fault();p.config_bad=true;
     assert(!ae9_dma_detach(&c));ae9_dma_park_owner(&c);devres_release(&p);
+    struct device_driver other={.name="other-driver"};
+    assert(device_match_driver_override(&p.dev,&other)==0 &&
+           "failed detach must keep other drivers excluded");
     p.config_bad=false;p.reset_ok=true;
     assert(ae9_dma_quarantine_probe(&p)==-EBUSY && free_count==28);
     p.disconnected=true;fence_proven=true;

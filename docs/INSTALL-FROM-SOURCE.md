@@ -218,6 +218,13 @@ starts them again; before unload it requests a verified DMA fence for every
 bound function. If the fence fails, the module remains pinned and the card
 is left unavailable, with the original DMA ownership retained. A subsequent
 quiesce request may retry the fence while the PCI binding is intact.
+The read-only `dma_state` attribute distinguishes `active`, `quiescing`,
+`fault`, `retained` (no usable card, ownership kept for recovery), and
+`quiesced`. A busy ALSA file can delay the final fence. A STOP fault
+during disconnect still triggers PCI containment before returning; an
+unconfirmed containment is an I/O error, even with files open. Do not
+clear `driver_override` while the driver retains DMA ownership. If
+shutdown cannot confirm the fence, fully power off before another boot.
 Use the quiesce step before manual PCI unbind too. A forced module unload
 or a PCI sysfs remove that bypasses quiesce can defeat these lifetime
 guarantees. Anything else still holding the card is listed

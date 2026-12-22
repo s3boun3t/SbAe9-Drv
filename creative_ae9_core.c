@@ -4157,6 +4157,7 @@ static void ae9_debugfs_add(struct creative_chip *chip)
 static void ae9_debugfs_remove(struct creative_chip *chip)
 {
 	debugfs_remove_recursive(chip->dbg_dir);
+	chip->dbg_dir = NULL;
 	mutex_lock(&ae9_owner_mutex);
 	if (ae9_dbg_first == chip)
 		ae9_dbg_first = NULL;
@@ -6177,7 +6178,7 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 	bool do_reset = bus_reset != 0;
 	int ret, fret;
 
-	if (READ_ONCE(chip->dma_fault))
+	if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading))
 		return -EIO;
 	if (ae9_has_op(chip, bringup_check)) {
 		ret = chip->board->ops->bringup_check(chip, &do_reset);
@@ -6252,7 +6253,15 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 		pci_restore_state(pdev);
 		pci_cfg_access_unlock(pdev);
 		pci_cfg_access_unlock(bridge);
+		if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading)) {
+			creative_ae9_dma_contain(chip);
+			return -EIO;
+		}
 		pci_set_master(pdev);
+		if (READ_ONCE(chip->dma_fault) || READ_ONCE(chip->unloading)) {
+			creative_ae9_dma_contain(chip);
+			return -EIO;
+		}
 		dev_info(&pdev->dev, "secondary bus reset via %s: %d, ready after %d ms (id 0x%08x)\n",
 			 pci_name(bridge), rret, waited, id);
 		creative_ae9_log_state(chip, "after bus reset");
@@ -6473,6 +6482,8 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *why);
 static void creative_ae9_stop_works(struct creative_chip *chip);
 static void creative_ae9_set_unloading(struct creative_chip *chip);
+static bool ae9_disconnect_card(struct creative_chip *chip);
+static void ae9_close_dma_recovery(struct creative_chip *chip);
 
 static int creative_ae9_hw_bringup_retry(struct creative_chip *chip, const char *what)
 {
@@ -6543,6 +6554,33 @@ static bool ae9_pci_pending_clear(struct pci_dev *pdev)
 	       status != U16_MAX && !(status & PCI_EXP_DEVSTA_TRPND);
 }
 
+/* Process context, including a failed STOP with ALSA files still open.
+ * This stops new bus-master requests but does not release DMA memory.
+ * A complete engine fence is still required before detach.
+ */
+bool creative_ae9_dma_contain(struct creative_chip *chip)
+{
+	if (!pci_dev_is_disconnected(chip->pci) &&
+	    ae9_pci_master_off(chip->pci) &&
+	    ae9_pci_pending_clear(chip->pci))
+		return true;
+	/* A failed PCI check is not a fence. Try stopping the remaining
+	 * engines as well, without waiting behind a stuck command or
+	 * resetting the PCI function while ALSA still owns it.
+	 */
+	if (!pci_dev_is_disconnected(chip->pci) &&
+	    chip->pci->current_state == PCI_D0 &&
+	    mutex_trylock(&chip->corb_mutex)) {
+		creative_ae9_dma_stop_all(chip);
+		mutex_unlock(&chip->corb_mutex);
+		if (ae9_pci_master_off(chip->pci) &&
+		    ae9_pci_pending_clear(chip->pci))
+			return true;
+	}
+	dev_err(chip->dev, "DMA containment unconfirmed (PCI master or pending transactions)\n");
+	return false;
+}
+
 /* PCI core checks the reset methods and the affected hierarchy. */
 static bool ae9_pci_reset_fence(struct pci_dev *pdev)
 {
@@ -6600,6 +6638,21 @@ static int ae9_dma_override_new_device(struct pci_dev *pdev)
 	return driver_set_override(&pdev->dev, &pdev->driver_override,
 				   CREATIVE_AE9_DRV_NAME, strlen(CREATIVE_AE9_DRV_NAME));
 #endif
+}
+
+/* Probe/remove hold device_lock. Reassert a lost guard before the core
+ * can hand the quarantined function to another driver. The older helper
+ * takes device_lock itself; those kernels require the pre-probe override.
+ */
+static void ae9_dma_reassert_override(struct pci_dev *pdev)
+{
+	if (ae9_dma_override_match(pdev) > 0)
+		return;
+#ifdef AE9_HAVE_DEVICE_DRIVER_OVERRIDE
+	if (!device_set_driver_override(&pdev->dev, CREATIVE_AE9_DRV_NAME))
+		return;
+#endif
+	dev_crit(&pdev->dev, "DMA quarantine override could not be restored\n");
 }
 
 static void ae9_dma_owner_unpin(struct ae9_dma_owner *owner)
@@ -6692,6 +6745,7 @@ static int ae9_dma_quarantine_probe(struct pci_dev *pdev)
 		    owner->bus != pdev->bus->number || owner->devfn != pdev->devfn)
 			continue;
 		ret = -EBUSY;
+		ae9_dma_reassert_override(pdev);
 		if (owner->pci != pdev || !owner->direct_recovery ||
 		    !ae9_direct_dma_context(&pdev->dev))
 			break;
@@ -6771,7 +6825,7 @@ static bool ae9_dma_fence(struct creative_chip *chip)
 		return true;
 	master_off = ae9_pci_master_off(chip->pci);
 	if (READ_ONCE(chip->suspend_dma_stopped) && !chip->dma_owner->position.buf)
-		return ae9_pci_pending_clear(chip->pci);
+		return master_off && ae9_pci_pending_clear(chip->pci);
 	if (chip->pci->current_state == PCI_D0) {
 		ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 		if (ctl != U32_MAX) {
@@ -6779,7 +6833,9 @@ static bool ae9_dma_fence(struct creative_chip *chip)
 			for (i = 0; i < 100; i++) {
 				ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 				if (ctl != U32_MAX && !(ctl & AZX_GCTL_RESET)) {
-					if (ae9_pci_pending_clear(chip->pci))
+					if (!master_off)
+						master_off = ae9_pci_master_off(chip->pci);
+					if (master_off && ae9_pci_pending_clear(chip->pci))
 						return true;
 					break;
 				}
@@ -6809,6 +6865,7 @@ static void ae9_dma_park_owner(struct creative_chip *chip)
 {
 	struct ae9_dma_owner *owner = chip->dma_owner;
 
+	ae9_dma_reassert_override(chip->pci);
 	mutex_lock(&ae9_dma_quarantine_lock);
 	owner->quarantined = true;
 	list_add_tail(&owner->quarantine, &ae9_dma_quarantine);
@@ -7134,6 +7191,7 @@ err_card:
 	creative_ae9_fx_remove(chip);
 	/* works first: dead_work walks the PCMs snd_card_free frees */
 	creative_ae9_stop_works(chip);
+	ae9_disconnect_card(chip);
 	snd_card_free(chip->card);
 	chip->card = NULL;
 	chip->answer_ctl = NULL;
@@ -7152,6 +7210,7 @@ err_hw:
 	chip->suspended = true;		/* IRQ handler: hands off */
 	if (chip->irq_on || chip->zxr_irq_registered)
 		synchronize_irq(pdev->irq);
+	ae9_close_dma_recovery(chip);
 	chip->detach_drained = true;
 	if (!ae9_dma_detach(chip)) {
 		dev_err(chip->dev, "Probe failed; PCI binding retained for DMA recovery\n");
@@ -7363,11 +7422,10 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
 }
 
 /*
- * From here on no "card stopped answering" handling queues dead_work or
- * notifies the card (ae9_corb_hung_check, dead_notify): the PCMs and the
- * card are freed before win_shutdown's verbs, which still run with
- * dsp_done set (ultrareview 2, #1). Under corb_mutex, so it is ordered
- * against a hung check in a verb that is running now.
+ * From here on no hung-card notification may use the ALSA card. A new
+ * DMA fault must still schedule hardware containment, until the final
+ * recovery gate is closed. Under corb_mutex so it is ordered against
+ * a hung check in a verb that is running now.
  */
 static void creative_ae9_set_unloading(struct creative_chip *chip)
 {
@@ -7407,6 +7465,44 @@ static void creative_ae9_stop_works(struct creative_chip *chip)
 	ae9_cancel_timed_works(chip);
 }
 
+/* No new START is admitted. ALSA can ignore a STOP error on disconnect
+ * and leave the file open. Contain any latched fault immediately, before
+ * waiting for the file or returning to userspace. Keep its pages owned.
+ */
+static bool ae9_disconnect_card(struct creative_chip *chip)
+{
+	if (chip->card)
+		snd_card_disconnect(chip->card);
+	return !READ_ONCE(chip->dma_fault) || creative_ae9_dma_contain(chip);
+}
+
+static bool ae9_card_has_files(struct creative_chip *chip)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (!chip->card)
+		return false;
+	spin_lock_irqsave(&chip->card->files_lock, flags);
+	busy = !list_empty(&chip->card->files_list);
+	spin_unlock_irqrestore(&chip->card->files_lock, flags);
+	return busy;
+}
+
+/* All producers have been drained. Serialize with the fault latch before
+ * the last cancellation; a late IRQ must not enqueue work after devres.
+ * The caller proceeds immediately to the final hardware fence.
+ */
+static void ae9_close_dma_recovery(struct creative_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->dma_recovery_closed = true;
+	spin_unlock_irqrestore(&chip->lock, flags);
+	cancel_work_sync(&chip->dead_work);
+}
+
 /*
  * The card's interrupts off, then the IRQ handler's hands off. In this order:
  * the line is a level-triggered INTx, and a handler that returns IRQ_NONE
@@ -7435,21 +7531,50 @@ static void creative_ae9_shutdown(struct pci_dev *pdev)
 {
 	struct creative_chip *chip = pci_get_drvdata(pdev);
 
-	if (!chip || chip->detach_drained)
+	if (!chip)
 		return;
+	if (chip->detach_drained) {
+		/* A failed probe or quiesce can leave all software users drained
+		 * while DMA is still unconfirmed. Retry before leaving the kernel.
+		 */
+		if (!ae9_dma_detach(chip))
+			dev_crit(chip->dev, "Shutdown DMA fence unconfirmed; cold power-off required\n");
+		return;
+	}
 	creative_ae9_set_unloading(chip);
 	/* a resume still in its wait has "suspended" set: waited for before
 	 * that is looked at, or it brings the card up behind the shutdown */
 	creative_ae9_stop_works(chip);
-	if (READ_ONCE(chip->suspended))
-		return;
-	if (ae9_is_zxr(chip)) {
-		zxr_shutdown(chip, "reboot/power-off");
-		return;
+	ae9_debugfs_remove(chip);
+	creative_ae9_fx_remove(chip);
+	if (!ae9_is_zxr(chip) && !chip->suspended &&
+	    !pci_dev_is_disconnected(pdev))
+		creative_ae9_dsd_abort(chip, "reboot/power-off");
+	ae9_disconnect_card(chip);
+	if (!chip->suspended && !pci_dev_is_disconnected(pdev)) {
+		if (!ae9_is_zxr(chip))
+			ae9_irq_hands_off(chip);
+		creative_ae9_win_shutdown(chip, "reboot/power-off");
 	}
-	creative_ae9_dsd_abort(chip, "reboot/power-off");	/* native DSD (pcm_dsd) off */
-	ae9_irq_hands_off(chip);
-	creative_ae9_win_shutdown(chip, "reboot/power-off");
+	creative_ae9_stop_works(chip);
+	creative_ae9_corb_free(chip);
+	chip->suspended = true;
+	if (chip->irq_on || chip->zxr_irq_registered)
+		synchronize_irq(pdev->irq);
+	/* With files still open, keep all ALSA resources and do not reset
+	 * the PCI function behind an active close callback. Verify BM off;
+	 * otherwise, with all users drained, try the full fence.
+	 */
+	if (ae9_card_has_files(chip)) {
+		if (!creative_ae9_dma_contain(chip))
+			dev_crit(chip->dev, "Shutdown DMA containment unconfirmed; cold power-off required\n");
+		else
+			dev_info(chip->dev, "Shutdown PCI master disabled; ALSA files still open\n");
+	} else {
+		ae9_close_dma_recovery(chip);
+		if (!ae9_dma_fence(chip))
+			dev_crit(chip->dev, "Shutdown DMA fence unconfirmed; cold power-off required\n");
+	}
 }
 
 static bool ae9_prepare_detach(struct creative_chip *chip)
@@ -7474,6 +7599,10 @@ static bool ae9_prepare_detach(struct creative_chip *chip)
 		/* native DSD (pcm_dsd) off while the CORB still runs */
 		if (!chip->suspended)
 			creative_ae9_dsd_abort(chip, "unload");
+		/* snd_card_free can wait indefinitely for open files. If STOP
+		 * failed in disconnect, attempt containment before that wait.
+		 */
+		ae9_disconnect_card(chip);
 		snd_card_free(chip->card);
 		chip->card = NULL;
 		chip->answer_ctl = NULL;	/* freed with the card */
@@ -7494,6 +7623,7 @@ static bool ae9_prepare_detach(struct creative_chip *chip)
 	chip->suspended = true;		/* IRQ handler: hands off */
 	if (chip->irq_on || chip->zxr_irq_registered)
 		synchronize_irq(pdev->irq);
+	ae9_close_dma_recovery(chip);
 	chip->detach_drained = true;
 	return ae9_dma_detach(chip);
 }
@@ -7517,8 +7647,7 @@ static ssize_t dma_quiesce_store(struct device *dev,
 				 const char *buf, size_t count)
 {
 	struct creative_chip *chip;
-	bool request, busy = false;
-	unsigned long flags;
+	bool request, contained = true;
 	int ret;
 
 	ret = kstrtobool(buf, &request);
@@ -7527,18 +7656,21 @@ static ssize_t dma_quiesce_store(struct device *dev,
 	if (!device_trylock(dev))
 		return -EBUSY;
 	chip = dev_get_drvdata(dev);
+	if (chip && !chip->dma_released)
+		ae9_dma_reassert_override(chip->pci);
 	if (chip && chip->card) {
 		creative_ae9_set_unloading(chip);
-		snd_card_disconnect(chip->card);
-		spin_lock_irqsave(&chip->card->files_lock, flags);
-		busy = !list_empty(&chip->card->files_list);
-		spin_unlock_irqrestore(&chip->card->files_lock, flags);
+		/* A resume already in progress must not re-enable mastering
+		 * after the containment attempt.
+		 */
+		cancel_work_sync(&chip->resume_work);
+		contained = ae9_disconnect_card(chip);
 	}
 	if (!chip) {
 		ret = -ENODEV;
-	} else if (busy) {
+	} else if (ae9_card_has_files(chip)) {
 		/* Disconnected files must close before their memory can move. */
-		ret = -EBUSY;
+		ret = contained ? -EBUSY : -EIO;
 	} else if (!ae9_prepare_detach(chip)) {
 		ret = -EIO;
 	} else {
@@ -7550,8 +7682,38 @@ static ssize_t dma_quiesce_store(struct device *dev,
 }
 static DEVICE_ATTR_WO(dma_quiesce);
 
+/* A successful PCI probe return may mean a retained binding with no
+ * usable ALSA card. Expose that distinction to the boot handover helper.
+ */
+static ssize_t dma_state_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct creative_chip *chip;
+	const char *state;
+
+	if (!device_trylock(dev))
+		return -EBUSY;
+	chip = dev_get_drvdata(dev);
+	if (!chip)
+		state = "unavailable";
+	else if (chip->dma_released)
+		state = "quiesced";
+	else if (chip->detach_drained || !chip->card)
+		state = "retained";
+	else if (READ_ONCE(chip->dma_fault) || creative_ae9_dead(chip))
+		state = "fault";
+	else if (READ_ONCE(chip->unloading))
+		state = "quiescing";
+	else
+		state = "active";
+	device_unlock(dev);
+	return sysfs_emit(buf, "%s\n", state);
+}
+static DEVICE_ATTR_RO(dma_state);
+
 static struct attribute *ae9_dma_attrs[] = {
 	&dev_attr_dma_quiesce.attr,
+	&dev_attr_dma_state.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(ae9_dma);
@@ -7574,8 +7736,13 @@ static int creative_ae9_suspend(struct device *dev)
 {
 	struct creative_chip *chip = dev_get_drvdata(dev);
 
-	if (!chip || READ_ONCE(chip->unloading))
+	if (!chip)
 		return 0;
+	/* A failed preparation must keep its original DMA context and must
+	 * not pass through a PCI suspend/resume that restores bus mastering.
+	 */
+	if (READ_ONCE(chip->unloading))
+		return chip->dma_released ? 0 : -EBUSY;
 	cancel_work_sync(&chip->resume_work);
 	cancel_work_sync(&chip->dead_work);
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D3hot);
@@ -7603,7 +7770,7 @@ static int creative_ae9_suspend(struct device *dev)
 	creative_ae9_corb_free(chip);
 	if (READ_ONCE(chip->dma_fault)) {
 		cancel_work_sync(&chip->dead_work);
-		pci_clear_master(chip->pci);
+		creative_ae9_dma_contain(chip);
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 		return -EIO;
 	}
@@ -7739,9 +7906,9 @@ static int creative_ae9_resume(struct device *dev)
 	struct creative_chip *chip = dev_get_drvdata(dev);
 
 	if (chip && READ_ONCE(chip->unloading))
-		return 0;
+		return creative_ae9_dma_contain(chip) ? 0 : -EIO;
 	if (chip && READ_ONCE(chip->dma_fault)) {
-		pci_clear_master(chip->pci);
+		creative_ae9_dma_contain(chip);
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 		return -EIO;
 	}

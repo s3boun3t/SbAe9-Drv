@@ -312,9 +312,8 @@ struct creative_chip {
 	bool			rings_stopped;	/* both command engines confirmed stopped */
 	bool			dma_fault;	/* unconfirmed DMA stop, latched until detach */
 	unsigned int		corb_to_run;	/* verb timeouts in a row */
-	bool			unloading;	/* remove/probe failure/power-off: no
-						 * dead_work or dead notice any more
-						 * (the PCMs and card go away) */
+	bool			unloading;	/* block START and ALSA fault notifications */
+	bool			dma_recovery_closed; /* all fault producers drained */
 	struct ae9_dma_owner	*dma_owner;
 	bool			detach_drained;
 	bool			dma_released;
@@ -930,6 +929,7 @@ void creative_ae9_release_dma_owner(struct ae9_dma_owner *owner);
 void creative_ae9_release_transfer(struct device *dev, struct ae9_retained_transfer *held);
 void creative_ae9_release_retained_dma(struct creative_chip *chip);
 void creative_ae9_dma_fault(struct creative_chip *chip);
+bool creative_ae9_dma_contain(struct creative_chip *chip);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);
 void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
