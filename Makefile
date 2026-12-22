@@ -17,6 +17,10 @@ obj-m += snd-hda-codec-creative-ae9.o
 # the kernel's own header instead of its version
 ccflags-y += $(shell grep -qs 'void hrtimer_setup\b' $(srctree)/include/linux/hrtimer.h && echo -DAE9_HAVE_HRTIMER_SETUP)
 
+# The older PCI driver_set_override() takes the device mutex itself.
+# Detect the newer generic helper, which can run with that mutex held.
+ccflags-y += $(shell grep -qs 'static inline int device_set_driver_override' $(srctree)/include/linux/device.h && echo -DAE9_HAVE_DEVICE_DRIVER_OVERRIDE)
+
 # make AE9_TEST=1: a test build, with the fault-injection hooks
 # rirb_inject, rirb_inject_us, hung_inject, dsp_fail_inject and
 # scp_full_inject (docs/OPTIONS.md), and the AE-7's ae7_test and ae7_lanes.

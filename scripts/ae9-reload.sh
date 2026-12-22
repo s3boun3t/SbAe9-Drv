@@ -184,6 +184,24 @@ if [ -n "$h" ] && [ $FORCE = 0 ]; then
 fi
 
 t=$(date +%s)
+# The driver pins its module until the DMA fence is confirmed. Prepare
+# each bound function while its PCI DMA/IOMMU context is still valid.
+prepared=()
+for d in /sys/bus/pci/drivers/"$MOD"/*:*; do
+	[ -e "$d/dma_quiesce" ] || continue
+	echo "quiescing DMA at ${d##*/}..."
+	if ! printf '1\n' | $SU tee "$d/dma_quiesce" >/dev/null; then
+		echo "DMA quiescence not confirmed; leaving the driver bound." >&2
+		restart; exit 1
+	fi
+	prepared+=("${d##*/}")
+done
+for bdf in "${prepared[@]}"; do
+	if ! printf '%s\n' "$bdf" | $SU tee "/sys/bus/pci/drivers/$MOD/unbind" >/dev/null; then
+		echo "PCI unbind failed at $bdf; stopping reload." >&2
+		restart; exit 1
+	fi
+done
 echo "unloading the driver..."
 if [ -d "$SYSMOD" ] && ! $SU modprobe -r $MOD; then
 	echo "The driver wouldn't unload. Holding the card:"; holders

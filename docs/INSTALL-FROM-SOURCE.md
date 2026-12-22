@@ -205,13 +205,25 @@ trusting the results.
 
 `ae9-reload` reloads in one go: it stops PipeWire, WirePlumber, the AE-9
 helper services and alsa-state, reloads the driver, waits for the card and
-starts them again; anything else still holding the card is listed
+starts them again; before unload it requests a verified DMA fence for every
+bound function. If the fence fails, the module remains pinned and the card
+is left unavailable, with the original DMA ownership retained. A subsequent
+quiesce request may retry the fence while the PCI binding is intact.
+Use the quiesce step before manual PCI unbind too. A forced module unload
+or a PCI sysfs remove that bypasses quiesce can defeat these lifetime
+guarantees. Anything else still holding the card is listed
 (`ae9-reload --check` only shows it). If the card's DSP won't start again, it
 says so: only a power-off helps then. By hand:
 
 ```sh
 systemctl --user stop pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber
 sudo systemctl stop alsa-state          # alsactl holds the control device
+# Close other ALSA users before preparing every bound function.
+for d in /sys/bus/pci/drivers/snd-hda-codec-creative-ae9/*:*; do
+    [ -e "$d/dma_quiesce" ] || continue
+    printf '1\n' | sudo tee "$d/dma_quiesce" >/dev/null || exit 1
+    printf '%s\n' "${d##*/}" | sudo tee /sys/bus/pci/drivers/snd-hda-codec-creative-ae9/unbind >/dev/null || exit 1
+done
 sudo modprobe -r snd-hda-codec-creative-ae9 && sudo modprobe snd-hda-codec-creative-ae9
 sleep 25; speaker-test -D hw:AE9 -c 2 -r 48000 -F S32_LE -t sine -l 2
 sudo systemctl start alsa-state; systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber

@@ -23,6 +23,8 @@
 #include <linux/seq_file.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
+#include <linux/swiotlb.h>
 #include <linux/iommu.h>
 #include <sound/core.h>
 #include <sound/control.h>
@@ -5977,7 +5979,7 @@ static void ae9_bus_reset_quiesce(struct creative_chip *chip)
 {
 	unsigned int st;
 
-	if (!chip->corb_buf && !chip->corb_keep)
+	if (!chip->corb_buf && !chip->dma_owner->rings.buf)
 		return;
 	st = creative_ae9_dma_stop_all(chip);
 	if (st)
@@ -6408,53 +6410,311 @@ static int creative_ae9_hw_bringup_retry(struct creative_chip *chip, const char 
 }
 
 /*
- * Final cleanup after PCM and command users have been drained. Disable bus
- * mastering even if MMIO is inaccessible. Free retained allocations only
- * after a confirmed controller reset or PCI disconnection.
+ * The PCI remove callback has no error return. Keep DMA ownership separate
+ * from devres, with a module reference acquired before the first DMA. A
+ * normal unload must first quiesce the bound function (dma_quiesce sysfs).
+ * An unexpected failed remove parks the owner instead of losing it.
  */
-static void ae9_dma_detach(struct creative_chip *chip)
+static DEFINE_MUTEX(ae9_dma_quarantine_lock);
+static LIST_HEAD(ae9_dma_quarantine);
+static struct pci_driver creative_ae9_driver;
+
+static bool ae9_pci_master_off(struct pci_dev *pdev)
+{
+	u16 command;
+
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == U16_MAX)
+		return false;
+	pci_clear_master(pdev);
+	return !pci_read_config_word(pdev, PCI_COMMAND, &command) &&
+	       command != U16_MAX && !(command & PCI_COMMAND_MASTER);
+}
+
+static bool ae9_pci_pending_clear(struct pci_dev *pdev)
+{
+	u16 status;
+
+	if (!pci_is_pcie(pdev))
+		return true; /* PCI reset, not this test, supplies the legacy fence */
+	return pci_wait_for_pending_transaction(pdev) &&
+	       !pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) &&
+	       status != U16_MAX && !(status & PCI_EXP_DEVSTA_TRPND);
+}
+
+/* PCI core checks the reset methods and the affected hierarchy. */
+static bool ae9_pci_reset_fence(struct pci_dev *pdev)
+{
+	if (pci_dev_is_disconnected(pdev))
+		return true;
+	if (!ae9_pci_master_off(pdev) || !ae9_pci_pending_clear(pdev) ||
+	    !creative_ae9_alone_on_bus(pdev))
+		return false;
+	if (pci_reset_function_locked(pdev))
+		return false;
+	return ae9_pci_master_off(pdev) && ae9_pci_pending_clear(pdev);
+}
+
+/*
+ * A DMA API allocation cannot in general be freed through an unbound
+ * device: its default IOMMU domain or DMA ops may have been destroyed.
+ * Limit post-unbind reclamation to the direct, coherent x86 mapping case
+ * with no device-specific allocator or DMA range map. Other owners must
+ * be released while the binding and its DMA context are intact.
+ */
+static bool ae9_direct_dma_context(struct device *dev)
+{
+	if (!IS_ENABLED(CONFIG_X86) || device_iommu_mapped(dev) ||
+	    get_dma_ops(dev) || !dev_is_dma_coherent(dev) ||
+	    dev->dma_range_map || is_swiotlb_for_alloc(dev))
+		return false;
+#ifdef CONFIG_DMA_DECLARE_COHERENT
+	if (dev->dma_mem)
+		return false;
+#endif
+#ifdef CONFIG_DMA_CMA
+	if (dev->cma_area)
+		return false;
+#endif
+	return true;
+}
+
+/* Older PCI kernels serialize their override with the device lock. */
+static int ae9_dma_override_match(struct pci_dev *pdev)
+{
+#ifdef AE9_HAVE_DEVICE_DRIVER_OVERRIDE
+	return device_match_driver_override(&pdev->dev, &creative_ae9_driver.driver);
+#else
+	return pdev->driver_override ?
+	       !strcmp(pdev->driver_override, CREATIVE_AE9_DRV_NAME) : -1;
+#endif
+}
+
+/* Called from BUS_NOTIFY_ADD_DEVICE, outside the device lock. */
+static int ae9_dma_override_new_device(struct pci_dev *pdev)
+{
+#ifdef AE9_HAVE_DEVICE_DRIVER_OVERRIDE
+	return device_set_driver_override(&pdev->dev, CREATIVE_AE9_DRV_NAME);
+#else
+	return driver_set_override(&pdev->dev, &pdev->driver_override,
+				   CREATIVE_AE9_DRV_NAME, strlen(CREATIVE_AE9_DRV_NAME));
+#endif
+}
+
+static void ae9_dma_owner_unpin(struct ae9_dma_owner *owner)
+{
+	if (owner->pinned) {
+		owner->pinned = false;
+		module_put(THIS_MODULE);
+	}
+}
+
+/* Devres runs after the IRQ and workqueue resources have been released. */
+static void ae9_dma_owner_drop(void *data)
+{
+	struct ae9_dma_owner *owner = data;
+	bool pinned = owner->pinned;
+
+	if (owner->quarantined)
+		return;
+#ifdef AE9_HAVE_DEVICE_DRIVER_OVERRIDE
+	if (owner->override_installed && ae9_dma_override_match(owner->pci) > 0)
+		device_set_driver_override(&owner->pci->dev, NULL);
+#endif
+	pci_dev_put(owner->pci);
+	kfree(owner);
+	if (pinned)
+		module_put(THIS_MODULE);
+}
+
+/* The original override is either absent or already selects this driver.
+ * Install our own override before DMA exposure so a failed detach cannot
+ * hand the still-active controller to an unrelated driver automatically.
+ */
+static int ae9_dma_owner_init(struct creative_chip *chip)
+{
+	struct device *dev = chip->dev;
+	struct ae9_dma_owner *owner;
+	int match, ret;
+
+	owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+	if (!owner)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&owner->quarantine);
+	owner->pci = pci_dev_get(chip->pci);
+	owner->domain = pci_domain_nr(chip->pci->bus);
+	owner->bus = chip->pci->bus->number;
+	owner->devfn = chip->pci->devfn;
+	owner->direct_recovery = ae9_direct_dma_context(dev);
+	if (!try_module_get(THIS_MODULE)) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	owner->pinned = true;
+	match = ae9_dma_override_match(chip->pci);
+	if (!match) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	if (match < 0) {
+#ifdef AE9_HAVE_DEVICE_DRIVER_OVERRIDE
+		ret = device_set_driver_override(dev, CREATIVE_AE9_DRV_NAME);
+		if (ret)
+			goto fail;
+		owner->override_installed = true;
+#else
+		/* driver_set_override() would recursively lock this device.
+		 * The shipped udev rules set the override before probing.
+		 */
+		dev_err(dev, "Set driver_override before probing on this kernel\n");
+		ret = -ENODEV;
+		goto fail;
+#endif
+	}
+	chip->dma_owner = owner;
+	return devm_add_action_or_reset(dev, ae9_dma_owner_drop, owner);
+
+fail:
+	ae9_dma_owner_drop(owner);
+	return ret;
+}
+
+/* Probe holds the device lock. Never enable bus mastering before this check. */
+static int ae9_dma_quarantine_probe(struct pci_dev *pdev)
+{
+	struct ae9_dma_owner *owner, *released = NULL;
+	int ret = 0;
+
+	mutex_lock(&ae9_dma_quarantine_lock);
+	list_for_each_entry(owner, &ae9_dma_quarantine, quarantine) {
+		if (owner->domain != pci_domain_nr(pdev->bus) ||
+		    owner->bus != pdev->bus->number || owner->devfn != pdev->devfn)
+			continue;
+		ret = -EBUSY;
+		if (owner->pci != pdev || !owner->direct_recovery ||
+		    !ae9_direct_dma_context(&pdev->dev))
+			break;
+		if (!ae9_pci_reset_fence(pdev))
+			break;
+		creative_ae9_release_dma_owner(owner);
+		list_del_init(&owner->quarantine);
+		owner->quarantined = false;
+		released = owner;
+		ret = 0;
+		break;
+	}
+	mutex_unlock(&ae9_dma_quarantine_lock);
+	if (released)
+		ae9_dma_owner_drop(released);
+	if (ret)
+		dev_err(&pdev->dev, "Previous DMA owner is quarantined; refusing probe\n");
+	return ret;
+}
+
+/*
+ * PCI bus removal is notified before IOMMU device teardown. Only use the
+ * direct recovery path here, and only for a PCI-confirmed disconnect.
+ * A logical sysfs remove is not evidence that the hardware is gone.
+ */
+static int ae9_dma_pci_notify(struct notifier_block *nb, unsigned long event,
+			     void *data)
+{
+	struct pci_dev *pdev = to_pci_dev(data);
+	struct ae9_dma_owner *owner, *released = NULL;
+
+	if (event == BUS_NOTIFY_ADD_DEVICE) {
+		mutex_lock(&ae9_dma_quarantine_lock);
+		list_for_each_entry(owner, &ae9_dma_quarantine, quarantine) {
+			if (owner->domain != pci_domain_nr(pdev->bus) ||
+			    owner->bus != pdev->bus->number || owner->devfn != pdev->devfn)
+				continue;
+			if (ae9_dma_override_new_device(pdev))
+				dev_crit(&pdev->dev, "Could not install DMA quarantine override\n");
+			break;
+		}
+		mutex_unlock(&ae9_dma_quarantine_lock);
+		return NOTIFY_DONE;
+	}
+	if (event != BUS_NOTIFY_DEL_DEVICE ||
+	    !pci_dev_is_disconnected(pdev))
+		return NOTIFY_DONE;
+	mutex_lock(&ae9_dma_quarantine_lock);
+	list_for_each_entry(owner, &ae9_dma_quarantine, quarantine) {
+		if (owner->pci != pdev || !owner->direct_recovery ||
+		    !ae9_direct_dma_context(&pdev->dev))
+			continue;
+		creative_ae9_release_dma_owner(owner);
+		list_del_init(&owner->quarantine);
+		owner->quarantined = false;
+		released = owner;
+		break;
+	}
+	mutex_unlock(&ae9_dma_quarantine_lock);
+	if (released)
+		ae9_dma_owner_drop(released);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ae9_dma_pci_nb = {
+	.notifier_call = ae9_dma_pci_notify,
+};
+
+/* No PCM, IRQ handler, work item or debugfs operation may arm DMA here. */
+static bool ae9_dma_fence(struct creative_chip *chip)
 {
 	u32 ctl;
-	u16 command;
-	bool master_off;
 	unsigned int i;
-	bool safe = pci_dev_is_disconnected(chip->pci);
+	bool master_off;
 
-	pci_clear_master(chip->pci);
-	master_off = !pci_read_config_word(chip->pci, PCI_COMMAND, &command) &&
-		     command != U16_MAX && !(command & PCI_COMMAND_MASTER);
-	if (!safe && chip->pci->current_state == PCI_D0) {
+	if (pci_dev_is_disconnected(chip->pci))
+		return true;
+	master_off = ae9_pci_master_off(chip->pci);
+	if (READ_ONCE(chip->suspend_dma_stopped) && !chip->dma_owner->position.buf)
+		return ae9_pci_pending_clear(chip->pci);
+	if (chip->pci->current_state == PCI_D0) {
 		ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 		if (ctl != U32_MAX) {
 			writel(ctl & ~AZX_GCTL_RESET, chip->hda_regs + AZX_REG_GCTL);
 			for (i = 0; i < 100; i++) {
 				ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 				if (ctl != U32_MAX && !(ctl & AZX_GCTL_RESET)) {
-					safe = true;
+					if (ae9_pci_pending_clear(chip->pci))
+						return true;
 					break;
 				}
 				udelay(10);
 			}
 		}
 	}
-	/* A PCIe function reset is a last fence after transaction drain.
-	 * Probe/remove hold the PCI device lock. Avoid a bridge reset on
-	 * a shared bus or attempting config-space recovery on legacy PCI.
+	/* This also supports a conventional PCI function on an isolated bus. */
+	return master_off && ae9_pci_reset_fence(chip->pci);
+}
+
+/* Return failure while still bound, so the DMA API context stays valid. */
+static bool ae9_dma_detach(struct creative_chip *chip)
+{
+	if (chip->dma_released)
+		return true;
+	if (!ae9_dma_fence(chip)) {
+		dev_err(chip->dev, "DMA quiescence unconfirmed; retaining allocations\n");
+		return false;
+	}
+	creative_ae9_release_dma_owner(chip->dma_owner);
+	chip->dma_released = true;
+	return true;
+}
+
+static void ae9_dma_park_owner(struct creative_chip *chip)
+{
+	struct ae9_dma_owner *owner = chip->dma_owner;
+
+	mutex_lock(&ae9_dma_quarantine_lock);
+	owner->quarantined = true;
+	list_add_tail(&owner->quarantine, &ae9_dma_quarantine);
+	mutex_unlock(&ae9_dma_quarantine_lock);
+	/* Direct unbind is possible through PCI core paths. Keep the override
+	 * and module pin even though all device-managed state goes away.
 	 */
-	if (!safe && READ_ONCE(chip->dma_fault) && master_off &&
-	    pci_is_pcie(chip->pci) && creative_ae9_alone_on_bus(chip->pci) &&
-	    pci_wait_for_pending_transaction(chip->pci) &&
-	    !pci_reset_function_locked(chip->pci)) {
-		pci_clear_master(chip->pci);
-		safe = true;
-	}
-	if (safe) {
-		creative_ae9_release_retained_dma(chip);
-	} else if (READ_ONCE(chip->dma_fault)) {
-		dev_err(chip->dev, "DMA quiescence unconfirmed at detach; retaining allocations\n");
-	}
-	if (safe || chip->rings_stopped)
-		creative_ae9_corb_release(chip);
+	dev_crit(chip->dev, "DMA ownership quarantined after failed detach; new probe blocked\n");
 }
 
 static void creative_ae9_destroy_wq(void *wq)
@@ -6485,13 +6745,14 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		return -ENODEV;
 	}
 
+	ret = ae9_dma_quarantine_probe(pdev);
+	if (ret)
+		return ret;
 	ret = pcim_enable_device(pdev);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
 		return ret;
 	}
-
-	pci_set_master(pdev);
 
 	if (verb_log) {
 		mutex_lock(&ae9_owner_mutex);
@@ -6551,6 +6812,9 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 
 	chip->pci = pdev;
 	chip->dev = &pdev->dev;
+	ret = ae9_dma_owner_init(chip);
+	if (ret)
+		return ret;
 	if (pdev->bus->self && pdev->bus->self->vendor == PCI_VENDOR_ID_ASMEDIA &&
 	    pdev->bus->self->device == 0x1080)
 		chip->asmedia = true;
@@ -6621,6 +6885,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		 layout->hda_bar, chip->hda_regs,
 		 layout->ext_bar, chip->ext_regs);
 
+	pci_set_master(pdev);
 	ret = creative_ae9_hw_bringup_retry(chip, "probe");
 	if (ret < 0)
 		goto err_hw;
@@ -6739,7 +7004,13 @@ err_hw:
 		creative_ae9_corb_free(chip);
 	creative_ae9_stop_works(chip);	/* anything win_shutdown queued */
 	chip->suspended = true;		/* IRQ handler: hands off */
-	ae9_dma_detach(chip);
+	if (chip->irq_on)
+		synchronize_irq(pdev->irq);
+	chip->detach_drained = true;
+	if (!ae9_dma_detach(chip)) {
+		dev_err(chip->dev, "Probe failed; PCI binding retained for DMA recovery\n");
+		return 0;
+	}
 	return ret;
 }
 
@@ -6996,7 +7267,7 @@ static void creative_ae9_shutdown(struct pci_dev *pdev)
 {
 	struct creative_chip *chip = pci_get_drvdata(pdev);
 
-	if (!chip)
+	if (!chip || chip->detach_drained)
 		return;
 	creative_ae9_set_unloading(chip);
 	/* a resume still in its wait has "suspended" set: waited for before
@@ -7009,18 +7280,18 @@ static void creative_ae9_shutdown(struct pci_dev *pdev)
 	creative_ae9_win_shutdown(chip, "reboot/power-off");
 }
 
-static void creative_ae9_remove(struct pci_dev *pdev)
+static bool ae9_prepare_detach(struct creative_chip *chip)
 {
-	struct creative_chip *chip = pci_get_drvdata(pdev);
+	struct pci_dev *pdev = chip->pci;
 
-	if (!chip)
-		return;
+	if (chip->detach_drained)
+		return ae9_dma_detach(chip);
 
 	creative_ae9_set_unloading(chip);
 	/* fx_remove first: after it an hp_custom write can't queue hp_work */
+	ae9_debugfs_remove(chip);
 	creative_ae9_fx_remove(chip);
 	creative_ae9_stop_works(chip);
-	ae9_debugfs_remove(chip);
 	/* the log's card: a new log for the next probe. The buffer stays
 	 * until the module goes: a verb or register access past the owner
 	 * check may still write into it */
@@ -7042,7 +7313,7 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	creative_ae9_stop_works(chip);
 
 	/* Windows' shutdown */
-	if (!chip->suspended)
+	if (!chip->suspended && !pci_dev_is_disconnected(pdev))
 		creative_ae9_win_shutdown(chip, "unload");
 
 	/* and anything win_shutdown's own effect re-sends queued */
@@ -7051,8 +7322,68 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	chip->suspended = true;		/* IRQ handler: hands off */
 	if (chip->irq_on)
 		synchronize_irq(pdev->irq);
-	ae9_dma_detach(chip);
+	chip->detach_drained = true;
+	return ae9_dma_detach(chip);
 }
+
+static void creative_ae9_remove(struct pci_dev *pdev)
+{
+	struct creative_chip *chip = pci_get_drvdata(pdev);
+
+	if (chip && !ae9_prepare_detach(chip))
+		ae9_dma_park_owner(chip);
+}
+
+/*
+ * Close the ALSA card, drain asynchronous users and obtain a fence while
+ * the DMA API still has a bound device. Retry is permitted after a
+ * failure; no audio or new DMA is admitted after the first request.
+ * device_trylock avoids waiting on a remove that is draining this file.
+ */
+static ssize_t dma_quiesce_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct creative_chip *chip;
+	bool request, busy = false;
+	unsigned long flags;
+	int ret;
+
+	ret = kstrtobool(buf, &request);
+	if (ret || !request)
+		return -EINVAL;
+	if (!device_trylock(dev))
+		return -EBUSY;
+	chip = dev_get_drvdata(dev);
+	if (chip && chip->card) {
+		creative_ae9_set_unloading(chip);
+		snd_card_disconnect(chip->card);
+		spin_lock_irqsave(&chip->card->files_lock, flags);
+		busy = !list_empty(&chip->card->files_list);
+		spin_unlock_irqrestore(&chip->card->files_lock, flags);
+	}
+	if (!chip) {
+		ret = -ENODEV;
+	} else if (busy) {
+		/* Disconnected files must close before their memory can move. */
+		ret = -EBUSY;
+	} else if (!ae9_prepare_detach(chip)) {
+		ret = -EIO;
+	} else {
+		ae9_dma_owner_unpin(chip->dma_owner);
+		ret = 0;
+	}
+	device_unlock(dev);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(dma_quiesce);
+
+static struct attribute *ae9_dma_attrs[] = {
+	&dev_attr_dma_quiesce.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(ae9_dma);
+
 
 /* ------------------------------------------------------------------ */
 /* PCI driver structure						  */
@@ -7071,7 +7402,7 @@ static int creative_ae9_suspend(struct device *dev)
 {
 	struct creative_chip *chip = dev_get_drvdata(dev);
 
-	if (!chip)
+	if (!chip || READ_ONCE(chip->unloading))
 		return 0;
 	cancel_work_sync(&chip->resume_work);
 	cancel_work_sync(&chip->dead_work);
@@ -7213,6 +7544,8 @@ static int creative_ae9_resume(struct device *dev)
 {
 	struct creative_chip *chip = dev_get_drvdata(dev);
 
+	if (chip && READ_ONCE(chip->unloading))
+		return 0;
 	if (chip && READ_ONCE(chip->dma_fault)) {
 		pci_clear_master(chip->pci);
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
@@ -7233,16 +7566,26 @@ static struct pci_driver creative_ae9_driver = {
 	.remove		= creative_ae9_remove,
 	.shutdown	= creative_ae9_shutdown,
 	.driver.pm	= pm_sleep_ptr(&creative_ae9_pm),
+	.driver.dev_groups = ae9_dma_groups,
 };
 
 static int __init creative_ae9_init(void)
 {
-	return pci_register_driver(&creative_ae9_driver);
+	int ret;
+
+	ret = bus_register_notifier(&pci_bus_type, &ae9_dma_pci_nb);
+	if (ret)
+		return ret;
+	ret = pci_register_driver(&creative_ae9_driver);
+	if (ret)
+		bus_unregister_notifier(&pci_bus_type, &ae9_dma_pci_nb);
+	return ret;
 }
 
 static void __exit creative_ae9_exit(void)
 {
 	pci_unregister_driver(&creative_ae9_driver);
+	bus_unregister_notifier(&pci_bus_type, &ae9_dma_pci_nb);
 	vfree(vlog_buf);	/* verb_log */
 }
 
