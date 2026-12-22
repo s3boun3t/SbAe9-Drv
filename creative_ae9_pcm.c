@@ -277,8 +277,9 @@ static bool ae9_bdl_may_free(struct creative_chip *chip, unsigned int base,
 	hi = readl(sd + AZX_REG_SD_BDLPU);
 	if (lo == U32_MAX || hi == U32_MAX)
 		goto unsafe;
-	if (hi != upper_32_bits(bdl) ||
-	    ((lo & ~0x7fU) != want && (lo & ~0x7fU) != want_al))
+	if (!READ_ONCE(chip->dma_fault) &&
+	    (hi != upper_32_bits(bdl) ||
+	     ((lo & ~0x7fU) != want && (lo & ~0x7fU) != want_al)))
 		return true;
 	if (ae9_sd_wait_stopped(chip, base, what))
 		return true;
@@ -321,7 +322,7 @@ static int ae9_pcm_release_bdl(struct creative_chip *chip,
 			       unsigned int base, void **raw, void **bdl,
 			       dma_addr_t addr, size_t size)
 {
-	struct ae9_retained_dma *held = &chip->retained[(base - 0x80) / 0x20];
+	struct ae9_retained_dma *held = &chip->dma_owner->retained[(base - 0x80) / 0x20];
 	int err = 0;
 
 	if (!*raw)
@@ -344,21 +345,34 @@ static int ae9_pcm_release_bdl(struct creative_chip *chip,
 }
 
 /* Only after a controller reset or PCI disconnection is confirmed. */
-void creative_ae9_release_retained_dma(struct creative_chip *chip)
+static void ae9_release_pcm_and_transfers(struct ae9_dma_owner *owner)
 {
+	struct device *dev = &owner->pci->dev;
 	unsigned int i;
 
-	creative_ae9_release_transfers(chip);
-
-	for (i = 0; i < ARRAY_SIZE(chip->retained); i++) {
-		struct ae9_retained_dma *held = &chip->retained[i];
+	for (i = 0; i < ARRAY_SIZE(owner->retained_transfer); i++)
+		creative_ae9_release_transfer(dev, &owner->retained_transfer[i]);
+	creative_ae9_release_transfer(dev, &owner->position);
+	for (i = 0; i < ARRAY_SIZE(owner->retained); i++) {
+		struct ae9_retained_dma *held = &owner->retained[i];
 
 		if (held->audio.area)
 			snd_dma_free_pages(&held->audio);
 		if (held->bdl)
-			dma_free_coherent(chip->dev, held->size, held->bdl, held->addr);
+			dma_free_coherent(dev, held->size, held->bdl, held->addr);
 		memset(held, 0, sizeof(*held));
 	}
+}
+
+void creative_ae9_release_dma_owner(struct ae9_dma_owner *owner)
+{
+	ae9_release_pcm_and_transfers(owner);
+	creative_ae9_release_transfer(&owner->pci->dev, &owner->rings);
+}
+
+void creative_ae9_release_retained_dma(struct creative_chip *chip)
+{
+	ae9_release_pcm_and_transfers(chip->dma_owner);
 }
 
 /*
@@ -3907,7 +3921,7 @@ static int zxr_dbpro_set_prepared(struct creative_chip *chip, unsigned int i,
 static struct ae9_retained_dma *zxr_dbpro_retained(struct creative_chip *chip,
 						   unsigned int i)
 {
-	return &chip->retained[(ae9_xcap_desc(chip, i)->base - 0x80) / 0x20];
+	return &chip->dma_owner->retained[(ae9_xcap_desc(chip, i)->base - 0x80) / 0x20];
 }
 
 static int zxr_dbpro_free_dma(struct creative_chip *chip,
@@ -4592,12 +4606,16 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 	__le32 *posbuf;
 	unsigned int i, k;
 	int ret = 0;
+	u32 ctl;
 
 	if (chip->suspended || chip->card_gone || chip->card_hung || !chip->corb_buf) {
 		seq_puts(m, "card not readable now (suspended, gone or not up)\n");
 		return 0;
 	}
 	mutex_lock(&ra_mutex);
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading) ||
+	    chip->dma_owner->position.buf)
+		goto out;
 	if (readl(chip->hda_regs + AZX_REG_DPLBASE) & AZX_DPLBASE_ENABLE) {
 		seq_puts(m, "the DMA position buffer is on already: not touched\n");
 		goto out;
@@ -4641,9 +4659,20 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 	 * position write the controller made before it (PCI ordering) */
 	creative_hda_writel(chip, AZX_REG_DPLBASE, 0);
 	creative_hda_writel(chip, AZX_REG_DPUBASE, 0);
-	creative_hda_readl(chip, AZX_REG_DPLBASE);
+	ctl = creative_hda_readl(chip, AZX_REG_DPLBASE);
 	usleep_range(1000, 2000);
-	dma_free_coherent(chip->dev, sz, posbuf, dma);
+	if (pci_dev_is_disconnected(chip->pci) ||
+	    (ctl != U32_MAX && !(ctl & AZX_DPLBASE_ENABLE))) {
+		dma_free_coherent(chip->dev, sz, posbuf, dma);
+	} else {
+		chip->dma_owner->position = (struct ae9_retained_transfer) {
+			.buf = posbuf, .buf_dma = dma, .buf_size = sz,
+		};
+		creative_ae9_dma_fault(chip);
+		atomic_inc(&chip->bdl_leaks);
+		creative_ae9_health_notify(chip);
+		ret = -EIO;
+	}
 	ae9_ra_report(m, "playback", &r[0]);
 	ae9_ra_report(m, "optical out", &r[1]);
 out:

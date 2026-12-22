@@ -101,11 +101,11 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	creative_ae9_r51_reset(chip);
 
 	/* Reuse the rings parked by corb_free() (suspend/resume) */
-	if (!chip->corb_buf && chip->corb_keep) {
-		chip->corb_buf = chip->corb_keep;
-		chip->corb_dma = chip->corb_keep_dma;
-		chip->rirb_buf = chip->rirb_keep;
-		chip->rirb_dma = chip->rirb_keep_dma;
+	if (!chip->corb_buf && chip->dma_owner->rings.buf) {
+		chip->corb_buf = chip->dma_owner->rings.buf;
+		chip->corb_dma = chip->dma_owner->rings.buf_dma;
+		chip->rirb_buf = chip->dma_owner->rings.bdl;
+		chip->rirb_dma = chip->dma_owner->rings.bdl_dma;
 	}
 
 	/* Allocate DMA-coherent buffer for CORB (256 * 4 = 1 KB) */
@@ -327,6 +327,15 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 	mutex_lock(&chip->corb_mutex);
 	if (!chip->corb_buf && !chip->rirb_buf)
 		goto out;
+	if (pci_dev_is_disconnected(chip->pci)) {
+		chip->rings_stopped = true;
+		goto park;
+	}
+	if (chip->pci->current_state != PCI_D0) {
+		chip->rings_stopped = false;
+		creative_ae9_dma_fault(chip);
+		goto park;
+	}
 	/* Disable CORB DMA */
 	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0);
 	/* Disable RIRB DMA */
@@ -346,13 +355,16 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 		chip->unsol_parked = true;
 	}
 
+park:
 	/* park the buffers for the next corb_init; with
 	 * corb_buf NULL every verb path falls back to immediate commands */
 	if (chip->corb_buf) {
-		chip->corb_keep = chip->corb_buf;
-		chip->corb_keep_dma = chip->corb_dma;
-		chip->rirb_keep = chip->rirb_buf;
-		chip->rirb_keep_dma = chip->rirb_dma;
+		chip->dma_owner->rings.buf = chip->corb_buf;
+		chip->dma_owner->rings.buf_dma = chip->corb_dma;
+		chip->dma_owner->rings.buf_size = ae9_dma_size(chip, CREATIVE_CORB_SIZE);
+		chip->dma_owner->rings.bdl = chip->rirb_buf;
+		chip->dma_owner->rings.bdl_dma = chip->rirb_dma;
+		chip->dma_owner->rings.bdl_size = ae9_dma_size(chip, CREATIVE_RIRB_SIZE);
 	}
 	chip->corb_buf = NULL;
 	chip->corb_dma = 0;
@@ -365,14 +377,7 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 /* Called after all DMA has been fenced and command users drained. */
 void creative_ae9_corb_release(struct creative_chip *chip)
 {
-	if (chip->corb_keep)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, CREATIVE_CORB_SIZE),
-				  chip->corb_keep, chip->corb_keep_dma);
-	if (chip->rirb_keep)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, CREATIVE_RIRB_SIZE),
-				  chip->rirb_keep, chip->rirb_keep_dma);
-	chip->corb_keep = NULL;
-	chip->rirb_keep = NULL;
+	creative_ae9_release_transfer(chip->dev, &chip->dma_owner->rings);
 }
 
 

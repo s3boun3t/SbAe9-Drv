@@ -127,7 +127,16 @@ FILES=(
     /etc/dracut.conf.d/creative-ae9.conf
 )
 
-echo "[1/4] Removing files..."
+# Quiesce before changing hand-over rules or clearing an override.
+for d in /sys/bus/pci/drivers/"$MOD"/*:*; do
+    [ -e "$d/dma_quiesce" ] || continue
+    echo "Quiescing DMA at ${d##*/}..."
+    if ! printf '1\n' > "$d/dma_quiesce"; then
+        echo "ERROR: DMA quiescence not confirmed; leaving the driver and rules in place." >&2
+        exit 1
+    fi
+done
+echo "[1/4] Preparing stock ownership..."
 # the AE-7 first: its opt-in pair out, and an AE-7 the stock driver would
 # hang parked. If that fails, stop before anything else is removed (the
 # opt-in files then still keep the AE-7 from snd_hda_intel).
@@ -141,16 +150,22 @@ if [ "$AE7_RC" != 0 ]; then
 fi
 PARKED=0
 if [ -e /etc/udev/rules.d/00-ae7-park.rules ] || [ -e /etc/modprobe.d/ae7-park.conf ]; then PARKED=1; fi
+# A pinned quarantined owner also prevents unloading; do not remove its
+# override or the driver files in that case.
+if lsmod | grep -q "^snd_hda_codec_creative_ae9 "; then
+    if ! modprobe -r "$MOD"; then
+        echo "ERROR: could not unload the driver; nothing removed." >&2
+        exit 1
+    fi
+fi
+
 for f in "${FILES[@]}" ; do
     for g in "$f" "$f.off-vfio"; do
         [ -e "$g" ] && rm -v "$g"
     done
 done
 
-echo "[2/4] Unloading the module if loaded..."
-if lsmod | grep -q "^snd_hda_codec_creative_ae9 "; then
-    modprobe -r "$MOD" 2>/dev/null || echo "  could not unload (in use); it will be gone after reboot"
-fi
+echo "[2/4] Restoring driver overrides..."
 # an AE-7 (PCI 1102:0010, subsystem 0x0081) marked for this driver: clear the
 # mark, so the stock driver may take it (fully at the next boot); a parked
 # AE-7 keeps it, so nothing takes it now either

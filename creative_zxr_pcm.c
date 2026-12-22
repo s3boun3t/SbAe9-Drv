@@ -425,7 +425,7 @@ static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base)
 	dev_err(chip->dev, "ZxR: SD %#x did not stop; bus mastering disabled\n",
 		base);
 	/* A confirmed controller reset fences all stream descriptors. */
-	return creative_zxr_hold_reset(chip) ?: -EIO;
+	return creative_zxr_hold_reset(chip) ? -ETIMEDOUT : -EIO;
 }
 
 /* The DBpro slots and What U Hear store their rings in xcap. */
@@ -446,7 +446,7 @@ static void zxr_retain_dma(struct creative_chip *chip, struct snd_pcm_substream 
 			   enum zxr_pcm_path path)
 {
 	unsigned int base = zxr_pcm_base(chip, path);
-	struct ae9_retained_dma *held = &chip->retained[(base - 0x80) / 0x20];
+	struct ae9_retained_dma *held = &chip->dma_owner->retained[(base - 0x80) / 0x20];
 
 	if (path == ZXR_PCM_OPTICAL) {
 		held->bdl = chip->opt_bdl_raw;
@@ -547,7 +547,7 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 		err = -EINVAL;
 	if (!err && path == ZXR_PCM_OPTICAL && !zxr_optical_available(chip))
 		err = -ENODEV;
-	if (!err && chip->retained[(base - 0x80) / 0x20].bdl)
+	if (!err && chip->dma_owner->retained[(base - 0x80) / 0x20].bdl)
 		err = -EBUSY;
 	/* PCM 0 must remain probeable at 5.1 while Direct is selected.
 	 * The Direct endpoint itself supports only stereo.

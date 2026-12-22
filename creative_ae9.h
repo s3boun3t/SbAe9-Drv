@@ -62,7 +62,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.15.0-zxr2"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.0-zxr3"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, AE-5 and ZxR, experimental) HDA controller"
 
 #define ZXR_CAPTURE_TAG 2
@@ -276,6 +276,25 @@ struct ae9_retained_transfer {
 	size_t buf_size, bdl_size;
 };
 
+/*
+ * DMA ownership must outlive the binding when remove cannot prove that
+ * every engine stopped. No ALSA, MMIO or workqueue pointers live here.
+ */
+struct ae9_dma_owner {
+	struct list_head quarantine;
+	struct pci_dev *pci;
+	struct ae9_retained_dma retained[30];
+	struct ae9_retained_transfer retained_transfer[30];
+	struct ae9_retained_transfer rings;
+	struct ae9_retained_transfer position;
+	int domain;
+	u8 bus, devfn;
+	bool direct_recovery;
+	bool override_installed;
+	bool pinned;
+	bool quarantined;
+};
+
 struct creative_chip {
 	struct pci_dev		*pci;
 	struct device		*dev;
@@ -296,8 +315,9 @@ struct creative_chip {
 	bool			unloading;	/* remove/probe failure/power-off: no
 						 * dead_work or dead notice any more
 						 * (the PCMs and card go away) */
-	struct ae9_retained_transfer retained_transfer[30];
-	struct ae9_retained_dma retained[30]; /* indexed by SD */
+	struct ae9_dma_owner	*dma_owner;
+	bool			detach_drained;
+	bool			dma_released;
 	atomic_t		bdl_leaks;	/* BDLs kept: their stream didn't stop */
 	bool			asmedia;	/* behind an ASMedia ASM1083/1085 bridge */
 	u8			br_discards;	/* bridge log lines that found its discard timer
@@ -618,8 +638,6 @@ struct creative_chip {
 	unsigned int		hu_ticks;
 	struct snd_kcontrol	*hu_vol_ctl;
 	struct snd_kcontrol	*hu_mute_ctl;
-	void			*corb_keep, *rirb_keep;	/* rings parked over suspend */
-	dma_addr_t		corb_keep_dma, rirb_keep_dma;
 	struct work_struct	resume_work;
 	bool			suspended;
 	bool			resuming;	/* bring-up from resume: fail fast */
@@ -908,7 +926,8 @@ static inline bool ae9_is_zxr(const struct creative_chip *chip)
  */
 void creative_ae9_dead_notify(struct creative_chip *chip);
 void creative_ae9_dma_dump(struct creative_chip *chip, const char *why);
-void creative_ae9_release_transfers(struct creative_chip *chip);
+void creative_ae9_release_dma_owner(struct ae9_dma_owner *owner);
+void creative_ae9_release_transfer(struct device *dev, struct ae9_retained_transfer *held);
 void creative_ae9_release_retained_dma(struct creative_chip *chip);
 void creative_ae9_dma_fault(struct creative_chip *chip);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);

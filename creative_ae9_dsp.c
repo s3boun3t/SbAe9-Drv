@@ -1437,7 +1437,7 @@ static void ae9_retain_transfer(struct creative_chip *chip, unsigned int base,
 				void *bdl, dma_addr_t bdl_dma, size_t bdl_size)
 {
 	struct ae9_retained_transfer *held =
-		&chip->retained_transfer[(base - 0x80) / 0x20];
+		&chip->dma_owner->retained_transfer[(base - 0x80) / 0x20];
 
 	*held = (struct ae9_retained_transfer) {
 		.buf = buf, .buf_dma = buf_dma, .buf_size = buf_size,
@@ -1448,19 +1448,14 @@ static void ae9_retain_transfer(struct creative_chip *chip, unsigned int base,
 	creative_ae9_health_notify(chip);
 }
 
-void creative_ae9_release_transfers(struct creative_chip *chip)
+void creative_ae9_release_transfer(struct device *dev,
+				   struct ae9_retained_transfer *held)
 {
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(chip->retained_transfer); i++) {
-		struct ae9_retained_transfer *held = &chip->retained_transfer[i];
-
-		if (held->buf)
-			dma_free_coherent(chip->dev, held->buf_size, held->buf, held->buf_dma);
-		if (held->bdl)
-			dma_free_coherent(chip->dev, held->bdl_size, held->bdl, held->bdl_dma);
-		memset(held, 0, sizeof(*held));
-	}
+	if (held->buf)
+		dma_free_coherent(dev, held->buf_size, held->buf, held->buf_dma);
+	if (held->bdl)
+		dma_free_coherent(dev, held->bdl_size, held->bdl, held->bdl_dma);
+	memset(held, 0, sizeof(*held));
 }
 
 static int xfer_stream_run(struct creative_chip *chip, unsigned int sdoff,

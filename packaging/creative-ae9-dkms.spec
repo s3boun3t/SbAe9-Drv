@@ -6,7 +6,7 @@
 # instead; this conflicts with them. Plain paths, no distro-specific macros,
 # so the same .noarch.rpm installs everywhere.
 %global srcname SbAe9-Drv
-%global drvversion 0.15.0-zxr2
+%global drvversion 0.15.0-zxr3
 %global modname snd-hda-codec-creative-ae9
 # WirePlumber 0.4 reads Lua (main.lua.d), 0.5 only the .conf and warns
 # "Old configuration file detected" for a .lua there: the .lua only where
@@ -19,7 +19,7 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.15.0~zxr2
+Version:        0.15.0~zxr3
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later

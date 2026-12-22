@@ -2231,13 +2231,18 @@ int creative_zxr_hold_reset(struct creative_chip *chip)
 	int err;
 
 	creative_zxr_dbpro_invalidate(chip, false);
+	chip->zxr_in_reset = false;
+	if (chip->pci->current_state != PCI_D0 ||
+	    pci_dev_is_disconnected(chip->pci))
+		return -ETIMEDOUT;
 	creative_hda_writel(chip, AZX_REG_GCTL, 0);
 	err = readl_poll_timeout(chip->hda_regs + AZX_REG_GCTL, ctl,
 				 !(ctl & AZX_GCTL_RESET), 1000, 20000);
+	if (!err && !ae9_pci_pending_clear(chip->pci))
+		err = -ETIMEDOUT;
 	chip->zxr_in_reset = !err;
-	if (!err) {
+	if (!err)
 		creative_ae9_release_retained_dma(chip);
-	}
 	return err;
 }
 
