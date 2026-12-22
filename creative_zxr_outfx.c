@@ -430,6 +430,8 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x29 + i,
 				      fx_f32(spk->polarity[i], 1));
+		if (soft && spk->polarity[i])
+			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
 					     "ZxR: speaker polarity %u not accepted (%d)\n",
@@ -455,12 +457,16 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x16,
 				      fx_f32(spk->xover, 1));
+		if (soft && spk->xover != 80)
+			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
 					     "ZxR: bass redirect crossover not accepted (%d)\n",
 					     soft);
 		soft = zxr_effect_scp(chip, 0x96, 0x1e,
 				      fx_f32(spk->sub_boost, 1));
+		if (soft && spk->sub_boost)
+			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
 					     "ZxR: subwoofer boost not accepted (%d)\n",

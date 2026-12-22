@@ -701,7 +701,8 @@ static int creative_ae9_stream_start(struct creative_chip *chip,
 	u32 ctl, intctl;
 
 	spin_lock_irqsave(&chip->lock, flags);
-	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading)) {
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading) ||
+	    (ae9_is_zxr(chip) && READ_ONCE(chip->zxr_router_read))) {
 		spin_unlock_irqrestore(&chip->lock, flags);
 		return -ENODEV;
 	}
@@ -1029,6 +1030,8 @@ static int ae9_spdif_out_apply_locked(struct creative_chip *chip)
 	u8 dig1 = AE9_SPDIF_DIG1_PCM | (nonaudio ? AE9_SPDIF_DIG1_NONAUDIO : 0);
 	u16 conv_fmt = fmt;
 	u32 want = 0;
+	unsigned long flags;
+	u32 generation = READ_ONCE(chip->zxr_dbpro_generation);
 	int err = 0;
 
 	/* the AE-7's non-audio stream as Windows' encoder sends it (W7 seq
@@ -1055,6 +1058,11 @@ static int ae9_spdif_out_apply_locked(struct creative_chip *chip)
 		want = 0;
 	if (ae9_is_zxr(chip) && !opt && !zxr_mirror_format_valid(fmt))
 		want = 0;
+	if (ae9_is_zxr(chip) && READ_ONCE(chip->zxr_dbpro_unresponsive))
+		return -ENODEV;
+	if (ae9_is_zxr(chip) && READ_ONCE(chip->zxr_spdif_sent_valid) &&
+	    want == chip->spdif_out_sent)
+		return 0;
 	if (want && (want != chip->spdif_out_sent || ae9_is_zxr(chip))) {
 		/* unbound first: Windows changes format and flag only on an
 		 * unbound converter. Switching from the mirror (tag 1, 24-bit)
@@ -1076,14 +1084,29 @@ static int ae9_spdif_out_apply_locked(struct creative_chip *chip)
 			err = err ?: ae9_spdif_out_verb(chip, 0x70d,
 						       AE9_SPDIF_DIG1_PCM);
 	}
-	if (err)
+	if (err) {
+		if (ae9_is_zxr(chip))
+			WRITE_ONCE(chip->zxr_spdif_sent_valid, false);
 		return err;
+	}
 	if (want != chip->spdif_out_sent)
 		ae9_dbg(chip, "optical out: %s (format 0x%04x%s)\n",
 			!want ? "no stream (silent)" : opt ? "separate stream" :
 			"following the main stream", (want >> 8) & 0xffff,
 			nonaudio ? ", non-audio" : "");
-	chip->spdif_out_sent = want;
+	if (ae9_is_zxr(chip)) {
+		spin_lock_irqsave(&chip->zxr_start_lock, flags);
+		if (generation != chip->zxr_dbpro_generation ||
+		    chip->zxr_dbpro_unresponsive) {
+			spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+			return -ENODEV;
+		}
+		chip->spdif_out_sent = want;
+		WRITE_ONCE(chip->zxr_spdif_sent_valid, true);
+		spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	} else {
+		chip->spdif_out_sent = want;
+	}
 	if (src)
 		chip->board->ops->spdif_source(chip, true);
 	return 0;
@@ -1149,7 +1172,8 @@ static int zxr_spdif_switch_put(struct creative_chip *chip, bool on,
 		int recovery;
 
 		WRITE_ONCE(*setting, previous);
-		recovery = READ_ONCE(chip->zxr_optical_ready) ?
+		recovery = READ_ONCE(chip->zxr_optical_ready) &&
+			   !READ_ONCE(chip->zxr_dbpro_unresponsive) ?
 			   ae9_spdif_out_apply_locked(chip) : 0;
 		if (recovery)
 			zxr_optical_error_locked(chip, recovery);
@@ -3649,7 +3673,8 @@ static int creative_ae9_xcap_open(struct snd_pcm_substream *substream)
 	if (ae9_is_zxr(chip)) {
 		if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 			return -ENODEV;
-		if (READ_ONCE(chip->suspended) || !READ_ONCE(chip->dsp_done))
+		if (READ_ONCE(chip->suspended) || !READ_ONCE(chip->dsp_done) ||
+		    READ_ONCE(chip->zxr_router_read))
 			return -EBUSY;
 	}
 	chip->xcap[i].substream = substream;
@@ -3769,15 +3794,70 @@ static void zxr_retain_audio(struct snd_pcm_substream *substream,
 static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
 				struct zxr_retained_dma *held);
 
+void creative_zxr_dbpro_work(struct work_struct *work)
+{
+	struct creative_chip *chip = container_of(work, struct creative_chip, zxr_dbpro_work);
+	unsigned long flags;
+	unsigned int i, dir;
+
+	for (i = 0; i < chip->npcms; i++) {
+		struct snd_pcm *pcm = chip->pcms[i];
+		struct snd_pcm_substream *ss;
+
+		if (pcm->device < ZXR_OPTICAL_IN_PCM || pcm->device > ZXR_LINE_IN_PCM)
+			continue;
+		mutex_lock(&pcm->open_mutex);
+		for (dir = 0; dir < 2; dir++)
+			for (ss = pcm->streams[dir].substream; ss; ss = ss->next) {
+				snd_pcm_stream_lock_irq(ss);
+				if (ss->runtime && (snd_pcm_running(ss) ||
+				    ss->runtime->state == SNDRV_PCM_STATE_PREPARED ||
+				    ss->runtime->state == SNDRV_PCM_STATE_PAUSED))
+					snd_pcm_stop(ss, SNDRV_PCM_STATE_XRUN);
+				snd_pcm_stream_unlock_irq(ss);
+			}
+		mutex_unlock(&pcm->open_mutex);
+	}
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	chip->zxr_dbpro_quiescing = false;
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+}
+
 void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost)
 {
 	unsigned long flags;
+	bool opt, in, line;
 
 	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	opt = chip->opt_format != 0;
+	in = chip->xcap[ZXR_XCAP_OPTICAL_IN].dbpro_prepared;
+	line = chip->xcap[ZXR_XCAP_LINE_IN].dbpro_prepared;
+	chip->zxr_dbpro_generation++;
 	chip->xcap[ZXR_XCAP_OPTICAL_IN].dbpro_prepared = false;
 	chip->xcap[ZXR_XCAP_LINE_IN].dbpro_prepared = false;
-	if (lost)
+	WRITE_ONCE(chip->zxr_optical_ready, false);
+	WRITE_ONCE(chip->zxr_spdif_sent_valid, false);
+	WRITE_ONCE(chip->opt_format, 0);
+	if (lost) {
 		WRITE_ONCE(chip->zxr_dbpro_unresponsive, true);
+		/* Stop any active DBpro SD before allowing another command to
+		 * recover the codec. ALSA notification is deferred.
+		 */
+		if (opt)
+			creative_ae9_stream_stop(chip, CREATIVE_OPT_STREAM_BASE);
+		WRITE_ONCE(chip->xcap[ZXR_XCAP_OPTICAL_IN].sil_running, false);
+		if (in)
+			creative_ae9_stream_stop(chip,
+				ae9_xcap_desc(chip, ZXR_XCAP_OPTICAL_IN)->base);
+		if (line)
+			creative_ae9_stream_stop(chip,
+				ae9_xcap_desc(chip, ZXR_XCAP_LINE_IN)->base);
+		if (!chip->unloading && chip->card && chip->zxr_dbpro_work.func &&
+		    !chip->zxr_dbpro_quiescing) {
+			chip->zxr_dbpro_quiescing = true;
+			schedule_work(&chip->zxr_dbpro_work);
+		}
+	}
 	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
 }
 
@@ -3788,7 +3868,8 @@ static int zxr_dbpro_set_prepared(struct creative_chip *chip, unsigned int i,
 	int err = 0;
 
 	spin_lock_irqsave(&chip->zxr_start_lock, flags);
-	if (prepared && READ_ONCE(chip->zxr_dbpro_unresponsive))
+	if (prepared && (READ_ONCE(chip->zxr_dbpro_unresponsive) ||
+			 chip->zxr_dbpro_quiescing))
 		err = -ENODEV;
 	chip->xcap[i].dbpro_prepared = prepared && !err;
 	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
@@ -3843,6 +3924,12 @@ static int ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 		err = -EBUSY;
 	err = err ?: zxr_dbpro_free_dma(chip, substream, i);
 	err = err ?: creative_ae9_xcap_hw_params(substream, params);
+	if (!err && substream->runtime->dma_buffer_p->bytes <
+	    ae9_dma_size(chip, params_buffer_bytes(params))) {
+		zxr_dbpro_free_dma(chip, substream, i);
+		snd_pcm_lib_free_pages(substream);
+		err = -ENOMEM;
+	}
 	mutex_unlock(&chip->zxr_mutex);
 	return err;
 }
@@ -4093,7 +4180,8 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 		if (dbpro) {
 			spin_lock_irqsave(&chip->zxr_start_lock, flags);
 			err = zxr_card_ready(chip);
-			if (!err && READ_ONCE(chip->zxr_dbpro_unresponsive))
+			if (!err && (READ_ONCE(chip->zxr_dbpro_unresponsive) ||
+				     chip->zxr_dbpro_quiescing || chip->zxr_router_read))
 				err = -ENODEV;
 			if (!err && !st->dbpro_prepared)
 				err = -EPIPE;

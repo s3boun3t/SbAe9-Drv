@@ -798,6 +798,8 @@ struct creative_chip {
 	bool			zxr_irq_registered;
 	bool			zxr_optical_pcm; /* SD6 reserved for optical */
 	bool			zxr_optical_ready;
+	bool			zxr_spdif_sent_valid;
+	bool			zxr_router_read; /* excludes PCM START under zxr_start_lock */
 	bool			zxr_optical_touched;
 	bool			zxr_optical_retry_blocked;
 	bool			zxr_optical_nonaudio;
@@ -864,6 +866,9 @@ struct creative_chip {
 	 * connects later is adopted from STATESTS. Counters are for debugfs
 	 * state only. */
 	bool			zxr_dbpro_unresponsive;
+	bool			zxr_dbpro_quiescing;
+	u32			zxr_dbpro_generation;
+	struct work_struct	zxr_dbpro_work;
 	unsigned int		zxr_dbpro_wakes;
 	unsigned int		zxr_dbpro_gone;
 	unsigned int		zxr_dbpro_hotplug;
@@ -885,6 +890,7 @@ void creative_zxr_release_firmware_dma(struct creative_chip *chip);
 int creative_zxr_wake_dbpro_node(struct creative_chip *chip, u8 nid,
 				ktime_t deadline, bool *stayed_asleep);
 int creative_zxr_dbpro_ready(struct creative_chip *chip);
+void creative_zxr_dbpro_work(struct work_struct *work);
 void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost);
 void creative_zxr_optical_shutdown(struct creative_chip *chip);
 int creative_zxr_stop_playback(struct creative_chip *chip, bool reprepare);

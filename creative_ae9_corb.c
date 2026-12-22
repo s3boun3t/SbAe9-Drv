@@ -1276,7 +1276,15 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 		/* A single ordinary command after ring recovery, outside the
 		 * mutex. Its timeout counts toward the normal hang threshold.
 		 */
-		ae9_corb_send_one(chip, probe, NULL, NULL);
+		u32 vendor = 0;
+		int probe_err;
+
+		probe_err = ae9_corb_send_one(chip, probe, &vendor, NULL);
+		if (!probe_err && vendor != 0x11020011) {
+			dev_err(chip->dev, "ZxR: unexpected primary codec %#x after DBpro loss\n",
+				vendor);
+			creative_ae9_dma_fault(chip);
+		}
 	}
 	return err;
 }

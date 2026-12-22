@@ -115,7 +115,8 @@ static int zxr_card_ready(struct creative_chip *chip)
 	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading) ||
 	    pci_dev_is_disconnected(chip->pci))
 		return -ENODEV;
-	if (READ_ONCE(chip->suspended) || !READ_ONCE(chip->dsp_done))
+	if (READ_ONCE(chip->suspended) || !READ_ONCE(chip->dsp_done) ||
+	    READ_ONCE(chip->zxr_router_read))
 		return -EBUSY;
 	return 0;
 }
@@ -755,6 +756,8 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	if (err)
 		goto out;
 	if (path == ZXR_PCM_OPTICAL) {
+		/* An explicit prepare permits one bounded recovery attempt. */
+		chip->zxr_optical_retry_blocked = false;
 		err = zxr_optical_setup(chip);
 		if (err)
 			goto out;
@@ -1123,9 +1126,11 @@ static int zxr_optical_clear_locked(struct creative_chip *chip)
 	zxr_pcm_format(chip, ZXR_PCM_OPTICAL, 0);
 	chip->zxr_optical_nonaudio = false;
 	chip->spdif_out_sent = 0;
+	WRITE_ONCE(chip->zxr_spdif_sent_valid, false);
 	if (!chip->zxr_optical_touched)
 		return 0;
-	if (!chip->corb_buf || !(chip->codec_ok_mask & BIT(AE9_SPDIF_CAD)) ||
+	if (!chip->corb_buf || READ_ONCE(chip->zxr_dbpro_unresponsive) ||
+	    !(chip->codec_ok_mask & BIT(AE9_SPDIF_CAD)) ||
 	    pci_dev_is_disconnected(chip->pci) || creative_ae9_dead(chip))
 		return -ENODEV;
 
@@ -1153,6 +1158,8 @@ static int zxr_optical_setup(struct creative_chip *chip)
 	bool stayed_asleep = false;
 	ktime_t deadline;
 	int err;
+	unsigned long flags;
+	u32 generation;
 
 	lockdep_assert_held(&chip->zxr_mutex);
 	if (READ_ONCE(chip->zxr_optical_ready) &&
@@ -1166,6 +1173,7 @@ static int zxr_optical_setup(struct creative_chip *chip)
 	err = creative_zxr_dbpro_ready(chip);
 	if (err)
 		return err;
+	generation = READ_ONCE(chip->zxr_dbpro_generation);
 	mutex_lock(&chip->spdif_mutex);
 	/* Share one D0 polling budget across the function group and widgets. */
 	deadline = ktime_add_ms(ktime_get(), 2000);
@@ -1193,8 +1201,16 @@ static int zxr_optical_setup(struct creative_chip *chip)
 	err = err ?: ae9_spdif_out_verb(chip, AC_VERB_SET_DIGI_CONVERT_3, 0x80);
 	err = err ?: ae9_spdif_verb(chip, ZXR_OPTICAL_PIN,
 				   AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_OUT_EN);
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	if (!err && (chip->zxr_dbpro_unresponsive ||
+		     generation != chip->zxr_dbpro_generation))
+		err = -ENODEV;
 	if (!err) {
+		WRITE_ONCE(chip->zxr_spdif_sent_valid, false);
 		WRITE_ONCE(chip->zxr_optical_ready, true);
+	}
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	if (!err) {
 		dev_info(chip->dev, "ZxR: DBpro optical path confirmed in D0\n");
 	} else if (!stayed_asleep) {
 		zxr_optical_error_locked(chip, err);

@@ -4055,6 +4055,7 @@ static int creative_dbg_router_show(struct seq_file *m, void *v)
 	struct creative_chip *chip = m->private;	/* this file's card */
 	time64_t now = ktime_get_real_seconds();
 	struct ae9_rtd *d;
+	unsigned long flags;
 
 	if (!chip)
 		return -ENODEV;
@@ -4065,6 +4066,11 @@ static int creative_dbg_router_show(struct seq_file *m, void *v)
 		seq_puts(m, "# refused: another router read is running (one at a time); nothing read\n");
 		return 0;
 	}
+	if (ae9_is_zxr(chip)) {
+		spin_lock_irqsave(&chip->zxr_start_lock, flags);
+		WRITE_ONCE(chip->zxr_router_read, true);
+		spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	}
 	d = kvzalloc(sizeof(*d), GFP_KERNEL);
 	if (d) {
 		d->chip = chip;
@@ -4072,6 +4078,11 @@ static int creative_dbg_router_show(struct seq_file *m, void *v)
 		d->timeouts = chip->corb_timeouts;
 		ae9_rtd_dump(d);
 		kvfree(d);
+	}
+	if (ae9_is_zxr(chip)) {
+		spin_lock_irqsave(&chip->zxr_start_lock, flags);
+		WRITE_ONCE(chip->zxr_router_read, false);
+		spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
 	}
 	mutex_unlock(&ae9_rtd_mutex);
 	return d ? 0 : -ENOMEM;

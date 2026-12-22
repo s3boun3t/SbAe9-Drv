@@ -187,12 +187,19 @@ int creative_zxr_dbpro_ready(struct creative_chip *chip)
 	bool stayed_asleep = false;
 	ktime_t deadline;
 	unsigned int tries;
-	u32 ssid = 0;
+	u32 ssid = 0, generation;
+	unsigned long flags;
 	int err;
 
 	if (!chip->corb_buf || pci_dev_is_disconnected(chip->pci) ||
 	    creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 		return -ENODEV;
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	generation = chip->zxr_dbpro_generation;
+	err = chip->zxr_dbpro_quiescing ? -EBUSY : 0;
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	if (err)
+		return err;
 	if (!zxr_dbpro_present(chip)) {
 		WRITE_ONCE(chip->zxr_dbpro_gone, chip->zxr_dbpro_gone + 1);
 		return -ENODEV;
@@ -234,7 +241,13 @@ int creative_zxr_dbpro_ready(struct creative_chip *chip)
 		dev_info(chip->dev,
 			 "ZxR: DBpro confirmed (SSID %#010x)\n", ssid);
 	}
+	spin_lock_irqsave(&chip->zxr_start_lock, flags);
+	if (generation != chip->zxr_dbpro_generation || chip->zxr_dbpro_quiescing) {
+		spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+		return -EAGAIN;
+	}
 	WRITE_ONCE(chip->zxr_dbpro_unresponsive, false);
+	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
 	WRITE_ONCE(chip->zxr_dbpro_wakes, chip->zxr_dbpro_wakes + 1);
 	return 0;
 }
@@ -683,6 +696,8 @@ static void zxr_cancel_works(struct creative_chip *chip)
 {
 	if (chip->zxr_jack_work.work.func)
 		cancel_delayed_work_sync(&chip->zxr_jack_work);
+	if (chip->zxr_dbpro_work.func)
+		flush_work(&chip->zxr_dbpro_work);
 }
 
 /* The PCM trigger runs in atomic context. Never hold this lock across HDA I/O. */
@@ -2271,6 +2286,7 @@ static int zxr_bringup(struct creative_chip *chip)
 	}
 	if (!chip->card) {
 		INIT_DELAYED_WORK(&chip->zxr_jack_work, zxr_jack_work);
+		INIT_WORK(&chip->zxr_dbpro_work, creative_zxr_dbpro_work);
 		chip->zxr_volume[0] = ZXR_VOLUME_DEFAULT;
 		chip->zxr_volume[1] = ZXR_VOLUME_DEFAULT;
 		/* Windows starts with the Master switch on; the value is kept
@@ -2517,6 +2533,8 @@ static void zxr_shutdown(struct creative_chip *chip, const char *why)
 		dev_warn(chip->dev, "ZxR: controller reset timed out (%d)\n", err);
 	dev_info(chip->dev, "ZxR: %s, bus mastering disabled\n", why);
 	mutex_unlock(&chip->zxr_mutex);
+	if (chip->zxr_dbpro_work.func)
+		flush_work(&chip->zxr_dbpro_work);
 }
 
 static const struct ae9_board_ops zxr_ops = {
