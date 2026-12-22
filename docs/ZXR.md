@@ -73,7 +73,7 @@ capture use the position correction without the microphone blank.
 
 | PCM device | Path |
 | --- | --- |
-| 0 | Analog playback (ACM or speakers, or Direct) and ACM mic |
+| 0 | Processed playback (ACM or speakers) and ACM mic |
 | 1 | Direct Stereo playback |
 | 2 | What U Hear capture, when a third input descriptor exists |
 | 3 | DBpro optical input, if present |
@@ -97,7 +97,19 @@ route default applies on WirePlumber 0.5.14 and later; earlier 0.5 versions
 use the global default. Saved ALSA and WirePlumber values can override
 both. Check the actual volume and mute before starting playback. The
 Direct Stereo PCM uses software volume; Master Playback Switch also
-controls its pin.
+controls its pin. Raw ALSA clients on PCM 1 must control their sample level.
+PCM 0 cannot bind the Direct DAC. An inactive playback endpoint may be
+prepared for ACP probing without a converter binding; it refuses START
+until the output is selected and prepare is repeated. A Direct stream
+invalidated when changing to DSP above 96 kHz requires new hw_params or
+close. The ACM Gain Applied control reports the last confirmed relay
+state (Unknown, Low, or High), independently of the stored gain request.
+
+The optional DBpro input profiles can be selected independently of the
+other DBpro devices. Profile probing and saved volume restoration still
+need hardware validation with ACP and WirePlumber. The 5.1 What U Hear
+layout and optional speaker polarity, crossover and subwoofer gain are
+experimental; receiver compatibility and effect response need measurement.
 
 The ZxR debugfs directory is named by its PCI address. The `state` and
 `jack` files, read-only command whitelist and the common 0.15 `router`

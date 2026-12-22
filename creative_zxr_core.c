@@ -1433,7 +1433,7 @@ retry:
 	}
 	if (change_dac || !chip->zxr_output_valid) {
 		zxr_output_valid(chip, false);
-		err = creative_zxr_stop_playback(chip, change_dac);
+		err = creative_zxr_stop_playback(chip, true);
 		if (change_dac && runtime)
 			mutex_unlock(&runtime->buffer_mutex);
 		if (!err && change_dac)

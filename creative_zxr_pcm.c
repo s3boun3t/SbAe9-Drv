@@ -729,25 +729,25 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	if (err)
 		goto out;
 	if (path == ZXR_PCM_PLAYBACK) {
-		/* PCM 0 uses the hardware Master mixer. PCM 1 is the raw
-		 * Direct endpoint with software volume in the desktop profile.
-		 * Never bind one endpoint to the other's converter.
+		/* A client that held a Direct stream across the DAC change
+		 * must replace the old configuration, even on repeated prepare.
 		 */
-		if ((substream->pcm->device == ZXR_DIRECT_PCM) !=
-		    (chip->zxr_output == ZXR_DIRECT)) {
-			err = -EBUSY;
+		if (chip->zxr_reneg_runtime == runtime) {
+			err = -EINVAL;
 			goto out;
 		}
+		/* ALSA's hw_params also calls prepare during profile probing.
+		 * Leave the inactive endpoint unbound (pb_format remains 0).
+		 * START requires a new prepare in the matching output mode.
+		 */
+		if ((substream->pcm->device == ZXR_DIRECT_PCM) !=
+		    (chip->zxr_output == ZXR_DIRECT))
+			goto out;
 		if (!chip->zxr_output_valid) {
 			err = -EIO;
 			goto out;
 		}
 		if (chip->zxr_output == ZXR_DIRECT && runtime->channels != 2) {
-			err = -EINVAL;
-			goto out;
-		}
-		if (chip->zxr_reneg_runtime == runtime &&
-		    chip->zxr_output != ZXR_DIRECT && runtime->rate > 96000) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -867,7 +867,10 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		err = zxr_pcm_ready(chip, path);
 		if (!err) {
 			if (READ_ONCE(*configured) &&
-			    (path != ZXR_PCM_PLAYBACK || chip->zxr_output_valid) &&
+			    (path != ZXR_PCM_PLAYBACK ||
+			     (chip->zxr_output_valid &&
+			      ((substream->pcm->device == ZXR_DIRECT_PCM) ==
+			       (chip->zxr_output == ZXR_DIRECT)))) &&
 			    (path != ZXR_PCM_MIC || chip->zxr_infx_valid)) {
 				if (path == ZXR_PCM_MIC) {
 					ae9_cap_pos_reset(&chip->cap_pos);
