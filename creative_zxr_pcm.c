@@ -347,15 +347,24 @@ static bool zxr_stop_sd(struct creative_chip *chip, unsigned int base)
 	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 	if (ctl == U32_MAX)
 		ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-	if (ctl == U32_MAX)
+	if (ctl == U32_MAX) {
+		if (pci_dev_is_disconnected(chip->pci))
+			return true;
+		creative_ae9_dma_fault(chip);
 		return false;
+	}
 	if (!(ctl & SD_CTL_DMA_START))
 		return true;
 	ae9_sd_clear_run(chip, base, ctl);
-	if (!ae9_sd_wait_stopped(chip, base, "after ZxR PCM stop"))
+	if (!ae9_sd_wait_stopped(chip, base, "after ZxR PCM stop")) {
+		creative_ae9_dma_fault(chip);
 		return false;
+	}
 	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-	return ctl != U32_MAX && !(ctl & SD_CTL_DMA_START);
+	if (ctl != U32_MAX && !(ctl & SD_CTL_DMA_START))
+		return true;
+	creative_ae9_dma_fault(chip);
+	return false;
 }
 
 int creative_zxr_stop_playback(struct creative_chip *chip, bool reprepare)
@@ -402,17 +411,15 @@ static int zxr_adc_verb(struct creative_chip *chip, enum zxr_pcm_path path,
 
 static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base)
 {
-	unsigned long flags;
-
 	if (chip->zxr_in_reset || pci_dev_is_disconnected(chip->pci))
 		return 0;
-	if (chip->pci->current_state == PCI_D3hot || chip->pci->current_state == PCI_D3cold)
+	if (chip->pci->current_state != PCI_D0) {
+		creative_ae9_dma_fault(chip);
 		return -ETIMEDOUT;
+	}
 	if (zxr_stop_sd(chip, base))
 		return 0;
-	spin_lock_irqsave(&chip->zxr_start_lock, flags);
-	WRITE_ONCE(chip->card_hung, true);
-	spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+	creative_ae9_dma_fault(chip);
 	pci_clear_master(chip->pci);
 	dev_err(chip->dev, "ZxR: SD %#x did not stop; bus mastering disabled\n",
 		base);
@@ -513,9 +520,18 @@ static void zxr_pcm_free_bdl(struct creative_chip *chip, enum zxr_pcm_path path)
 		chip->opt_bdl_raw = NULL;
 		chip->opt_bdl = NULL;
 	} else if (path == ZXR_PCM_WUH) {
-		creative_ae9_xcap_bdl_free(chip, AE9_XCAP_WUH);
+		struct ae9_xcap_state *st = &chip->xcap[AE9_XCAP_WUH];
+
+		if (st->bdl_raw)
+			dma_free_coherent(chip->dev, st->bdl_size, st->bdl_raw, st->bdl_dma);
+		st->bdl_raw = NULL;
+		st->bdl = NULL;
 	} else if (path == ZXR_PCM_MIC) {
-		creative_ae9_cap_bdl_free(chip);
+		if (chip->cap_bdl_raw)
+			dma_free_coherent(chip->dev, chip->cap_bdl_size,
+					  chip->cap_bdl_raw, chip->cap_bdl_dma);
+		chip->cap_bdl_raw = NULL;
+		chip->cap_bdl = NULL;
 	} else if (chip->playback_bdl_raw) {
 		dma_free_coherent(chip->dev, chip->playback_bdl_size,
 				  chip->playback_bdl_raw, chip->playback_bdl_dma);
@@ -712,29 +728,25 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	if (err)
 		goto out;
 	if (path == ZXR_PCM_PLAYBACK) {
-		/* PCM 0 ("ZxR ACM") plays every output: the processed DSP
-		 * route in Headphones and Speakers, and the Direct converter
-		 * when Output Select is Direct Stereo. PCM 1 remains the raw
-		 * ALSA Direct-only interface; while it is selected for a
-		 * processed output, leave START gated (as before).
+		/* PCM 0 uses the hardware Master mixer. PCM 1 is the raw
+		 * Direct endpoint with software volume in the desktop profile.
+		 * Never bind one endpoint to the other's converter.
 		 */
-		if (substream->pcm->device == ZXR_DIRECT_PCM &&
-		    chip->zxr_output != ZXR_DIRECT)
+		if ((substream->pcm->device == ZXR_DIRECT_PCM) !=
+		    (chip->zxr_output == ZXR_DIRECT)) {
+			err = -EBUSY;
 			goto out;
+		}
 		if (!chip->zxr_output_valid) {
 			err = -EIO;
 			goto out;
 		}
-		/* Direct Stereo has no DSP mixer, so it is stereo only. */
 		if (chip->zxr_output == ZXR_DIRECT && runtime->channels != 2) {
 			err = -EINVAL;
 			goto out;
 		}
-		/* Refuse only the stale runtime that was live in Direct; a
-		 * fresh 192 kHz stream on the processed path is unchanged. */
 		if (chip->zxr_reneg_runtime == runtime &&
 		    chip->zxr_output != ZXR_DIRECT && runtime->rate > 96000) {
-			chip->zxr_reneg_runtime = NULL;
 			err = -EINVAL;
 			goto out;
 		}
@@ -872,7 +884,7 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		return err;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		if (!READ_ONCE(chip->suspended) && !READ_ONCE(chip->card_gone) &&
+		if (!READ_ONCE(chip->suspended) && !pci_dev_is_disconnected(chip->pci) &&
 		    !zxr_stop_sd(chip, base)) {
 			dev_warn_ratelimited(chip->dev, "ZxR: SD %#x STOP unconfirmed\n", base);
 			return -EIO;

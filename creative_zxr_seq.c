@@ -86,14 +86,15 @@ static int zxr_mute_pins(struct creative_chip *chip)
 	static const u8 pins[] = { ZXR_ACM_HP_PIN, ZXR_REAR_HP_PIN,
 				   ZXR_FRONT_PIN, ZXR_REAR_SURR_PIN };
 	unsigned int i;
-	int err;
+	int err = 0, ret;
 
 	for (i = 0; i < ARRAY_SIZE(pins); i++) {
-		err = zxr_set_output_pin(chip, pins[i], 0);
-		if (err)
-			return err;
+		ret = zxr_set_output_pin(chip, pins[i], 0);
+		if (!err)
+			err = ret;
 	}
-	return zxr_write(chip, ZXR_FRONT_PIN, AC_VERB_SET_EAPD_BTLENABLE, 0);
+	ret = zxr_write(chip, ZXR_FRONT_PIN, AC_VERB_SET_EAPD_BTLENABLE, 0);
+	return err ?: ret;
 }
 
 /*

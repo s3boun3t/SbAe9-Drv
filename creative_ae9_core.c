@@ -5557,6 +5557,17 @@ static const struct snd_kcontrol_new card_model_control = {
 	.get = card_model_get,
 };
 
+static void ae9_health_controls_add(struct creative_chip *chip)
+{
+	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
+	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
+		chip->answer_ctl = NULL;
+	chip->rt_free_true = -1;
+	chip->health_ctl = snd_ctl_new1(&health_control, chip);
+	if (snd_ctl_add(chip->card, chip->health_ctl) < 0)
+		chip->health_ctl = NULL;
+}
+
 void creative_ae9_dead_notify(struct creative_chip *chip)
 {
 	if (chip->answer_ctl && chip->card && !chip->unloading)
@@ -5769,13 +5780,7 @@ static void creative_ae9_hu_controls_add(struct creative_chip *chip)
 	chip->hu_out_ctl = snd_ctl_new1(&hu_out_control, chip);
 	if (snd_ctl_add(chip->card, chip->hu_out_ctl) < 0)
 		chip->hu_out_ctl = NULL;
-	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
-	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
-		chip->answer_ctl = NULL;
-	chip->rt_free_true = -1;
-	chip->health_ctl = snd_ctl_new1(&health_control, chip);
-	if (snd_ctl_add(chip->card, chip->health_ctl) < 0)
-		chip->health_ctl = NULL;
+	ae9_health_controls_add(chip);
 	chip->hu_disp_ctl = snd_ctl_new1(&hu_disp_control, chip);
 	if (snd_ctl_add(chip->card, chip->hu_disp_ctl) < 0)
 		chip->hu_disp_ctl = NULL;
@@ -6834,6 +6839,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		ret = zxr_add_playback_controls(chip);
 		if (ret < 0)
 			goto err_card;
+		ae9_health_controls_add(chip);
 	}
 	ret = snd_card_register(chip->card);
 	if (ret < 0) {

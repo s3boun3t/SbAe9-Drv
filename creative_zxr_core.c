@@ -328,6 +328,18 @@ static void zxr_volume_dump(struct creative_chip *chip, const char *when,
  * Called from the Master put and the Direct Output/bind sync points; a
  * plain volume write must never change the Direct pin state.
  */
+static void zxr_output_valid(struct creative_chip *chip, bool valid);
+static void zxr_force_amps_off(struct creative_chip *chip);
+static int zxr_mute_pins(struct creative_chip *chip);
+
+static void zxr_level_invalid(struct creative_chip *chip)
+{
+	zxr_output_valid(chip, false);
+	creative_zxr_stop_playback(chip, true);
+	zxr_mute_pins(chip);
+	zxr_force_amps_off(chip);
+}
+
 static int zxr_set_direct_mute(struct creative_chip *chip)
 {
 	if (chip->zxr_output != ZXR_DIRECT || !chip->zxr_output_valid)
@@ -393,6 +405,10 @@ static int zxr_volume_get(struct snd_kcontrol *kc,
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
 	mutex_lock(&chip->zxr_mutex);
+	if (!chip->zxr_output_valid) {
+		mutex_unlock(&chip->zxr_mutex);
+		return -EIO;
+	}
 	value->value.integer.value[0] = chip->zxr_volume[0];
 	value->value.integer.value[1] = chip->zxr_volume[1];
 	mutex_unlock(&chip->zxr_mutex);
@@ -432,7 +448,8 @@ static int zxr_volume_put(struct snd_kcontrol *kc,
 	err = zxr_set_volume(chip, volume);
 	if (err) {
 		/* A failed verb may have left only part of the new level set. */
-		zxr_set_volume(chip, chip->zxr_volume);
+		if (zxr_set_volume(chip, chip->zxr_volume))
+			zxr_level_invalid(chip);
 	} else {
 		memcpy(chip->zxr_volume, volume, sizeof(volume));
 		err = changed;
@@ -465,6 +482,10 @@ static int zxr_master_switch_get(struct snd_kcontrol *kc,
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
 
 	mutex_lock(&chip->zxr_mutex);
+	if (!chip->zxr_output_valid) {
+		mutex_unlock(&chip->zxr_mutex);
+		return -EIO;
+	}
 	/* ALSA Playback Switch: 1 = on (unmuted), 0 = off (muted). */
 	value->value.integer.value[0] = !chip->zxr_muted;
 	mutex_unlock(&chip->zxr_mutex);
@@ -495,9 +516,13 @@ static int zxr_master_switch_put(struct snd_kcontrol *kc,
 		 * new state: put the old state back before reporting the
 		 * failure.
 		 */
+		int volume_err, pin_err;
+
 		chip->zxr_muted = was_muted;
-		zxr_set_volume(chip, chip->zxr_volume);
-		zxr_set_direct_mute(chip);
+		volume_err = zxr_set_volume(chip, chip->zxr_volume);
+		pin_err = zxr_set_direct_mute(chip);
+		if (volume_err || pin_err)
+			zxr_level_invalid(chip);
 	} else {
 		err = changed;
 	}
@@ -977,11 +1002,18 @@ static ssize_t zxr_dbg_cmd_write(struct file *f, const char __user *ubuf,
 		mutex_unlock(&chip->zxr_mutex);
 		return -ENODEV;
 	}
+	if ((v >> 28) == ZXR_DBPRO_CAD &&
+	    (!(READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD)) ||
+	     !(READ_ONCE(chip->codec_mask) & BIT(ZXR_DBPRO_CAD)) ||
+	     READ_ONCE(chip->zxr_dbpro_unresponsive))) {
+		mutex_unlock(&chip->zxr_mutex);
+		return -ENODEV;
+	}
 	ret = creative_ae9_corb_send_verb_sync(chip, v, &resp);
 	scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 		  "verb 0x%08x -> ret=%d response=0x%08x\n", v, ret, resp);
 	mutex_unlock(&chip->zxr_mutex);
-	return len;
+	return ret ?: len;
 }
 
 static ssize_t zxr_dbg_cmd_read(struct file *f, char __user *ubuf,
@@ -1148,7 +1180,9 @@ static int zxr_dbg_state_show(struct seq_file *m, void *unused)
 			goto out;
 
 	seq_puts(m, "codec 2 (DBpro):\n");
-	dbpro_ok = READ_ONCE(chip->codec_mask) & BIT(ZXR_DBPRO_CAD);
+	dbpro_ok = (READ_ONCE(chip->codec_mask) & BIT(ZXR_DBPRO_CAD)) &&
+		   (READ_ONCE(chip->codec_ok_mask) & BIT(ZXR_DBPRO_CAD)) &&
+		   !READ_ONCE(chip->zxr_dbpro_unresponsive);
 	if (dbpro_ok)
 		for (i = 0; i < ARRAY_SIZE(dbpro_pins) && dbpro_ok; i++)
 			dbpro_ok = zxr_dbg_node(m, chip, ZXR_DBPRO_CAD,
@@ -1373,7 +1407,7 @@ retry:
 		      runtime->rate > 96000;
 	if (renegotiate) {
 		/* The app may try to recover the stopped stream; refuse its
-		 * 192 kHz re-prepare once so it closes/reopens at 96 kHz. */
+		 * 192 kHz re-prepare until the next hw_params or close. */
 		chip->zxr_reneg_runtime = runtime;
 		dev_info_ratelimited(chip->dev,
 				     "ZxR: leaving Direct with a %u Hz stream on PCM %u; stopping it for the %s, reopen at 96 kHz\n",
@@ -1806,8 +1840,10 @@ static int zxr_headphone_gain_put(struct snd_kcontrol *kc,
 		 * Master switch keeps a muted pin parked. */
 		if (!high) {
 			err = zxr_enable_acm_hp_pins(chip, direct);
-			if (err)
+			if (err) {
+				zxr_level_invalid(chip);
 				goto notify;
+			}
 		}
 		err = changed;
 		goto out;
@@ -1817,6 +1853,7 @@ static int zxr_headphone_gain_put(struct snd_kcontrol *kc,
 	if (err) {
 		/* The pin may be muted even if the readback failed. */
 		chip->zxr_hp_gain_valid = false;
+		zxr_level_invalid(chip);
 		goto notify;
 	}
 	if (high) {
@@ -1838,6 +1875,7 @@ recover_low:
 	recovery = recovery ?: zxr_enable_acm_hp_pins(chip, direct);
 	if (recovery) {
 		chip->zxr_hp_gain_valid = false;
+		zxr_level_invalid(chip);
 		dev_warn_ratelimited(chip->dev,
 				     "ZxR: headphone gain recovery failed (%d); retry Low gain\n",
 				     recovery);
@@ -1855,6 +1893,34 @@ static const struct snd_kcontrol_new zxr_headphone_gain = {
 	.info = snd_ctl_boolean_mono_info,
 	.get = zxr_headphone_gain_get,
 	.put = zxr_headphone_gain_put,
+};
+
+static int zxr_gain_applied_info(struct snd_kcontrol *kc,
+				 struct snd_ctl_elem_info *info)
+{
+	static const char * const names[] = { "Unknown", "Low", "High" };
+
+	return snd_ctl_enum_info(info, 1, ARRAY_SIZE(names), names);
+}
+
+static int zxr_gain_applied_get(struct snd_kcontrol *kc,
+				struct snd_ctl_elem_value *value)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+
+	mutex_lock(&chip->zxr_mutex);
+	value->value.enumerated.item[0] = !chip->zxr_hp_gain_valid ? 0 :
+					  chip->zxr_hp_high_gain ? 2 : 1;
+	mutex_unlock(&chip->zxr_mutex);
+	return 0;
+}
+
+static const struct snd_kcontrol_new zxr_gain_applied = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "ACM Gain Applied",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+	.info = zxr_gain_applied_info,
+	.get = zxr_gain_applied_get,
 };
 
 static int zxr_mic_boost_info(struct snd_kcontrol *kc,
@@ -2129,8 +2195,10 @@ static int zxr_add_controls(struct creative_chip *chip)
 
 	gain = snd_ctl_new1(&zxr_headphone_gain, chip);
 	err = snd_ctl_add(chip->card, gain);
-	if (!err)
+	if (!err) {
 		chip->zxr_hp_gain_ctl = gain;
+		err = snd_ctl_add(chip->card, snd_ctl_new1(&zxr_gain_applied, chip));
+	}
 	return err;
 }
 
@@ -2144,8 +2212,10 @@ int creative_zxr_hold_reset(struct creative_chip *chip)
 	err = readl_poll_timeout(chip->hda_regs + AZX_REG_GCTL, ctl,
 				 !(ctl & AZX_GCTL_RESET), 1000, 20000);
 	chip->zxr_in_reset = !err;
-	if (!err)
+	if (!err) {
 		creative_zxr_release_dma(chip);
+		creative_ae9_release_retained_dma(chip);
+	}
 	return err;
 }
 
@@ -2195,6 +2265,10 @@ static int zxr_bringup(struct creative_chip *chip)
 	int err, clock_err = 0;
 
 	mutex_lock(&chip->zxr_mutex);
+	if (READ_ONCE(chip->dma_fault)) {
+		err = -EIO;
+		goto out;
+	}
 	if (!chip->card) {
 		INIT_DELAYED_WORK(&chip->zxr_jack_work, zxr_jack_work);
 		chip->zxr_volume[0] = ZXR_VOLUME_DEFAULT;
