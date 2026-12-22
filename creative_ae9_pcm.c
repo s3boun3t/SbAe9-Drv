@@ -3168,29 +3168,32 @@ static snd_pcm_uframes_t ae9_cap_pos(struct ae9_cap_pos *cp, struct snd_pcm_runt
  * them only once the pointer returns it: each call clears from where the
  * last one stopped up to the position, and the blank ends when it reaches
  * AE9_CAP_BLANK(). Only the trigger start arms it (a pause's release or a
- * resume goes on where it was). A position below what is already cleared
- * is a wrap (an xrun's lap): those frames are the next lap's, so the blank
- * ends unfinished. Live input lost: 11 frames at 96 kHz, 5 at 48 kHz.
- * (Recordings are S32_LE only: 0 is silence, as ALSA's own clear.)
+ * resume goes on where it was). Count frames across buffer wraps: a small
+ * capture ring may turn several times during the first 3 ms. Never clear
+ * beyond the position confirmed in RAM by ae9_cap_pos(). Zero is silence
+ * for both supported integer sample containers.
  */
 #define AE9_CAP_BLANK(rate)	DIV_ROUND_UP((rate) * 3, 1000)
 
 static void ae9_cap_blank(struct ae9_cap_pos *cp, struct snd_pcm_runtime *rt, u32 p)
 {
 	u32 done = cp->blank & ~AE9_CAP_BLANK_ON;
-	u32 end, to;
+	u32 buf = rt->buffer_size;
+	u32 end, start, count, first;
 
 	if (!(cp->blank & AE9_CAP_BLANK_ON))
 		return;
-	if (p < done) {		/* wrapped: the next lap's frames */
-		cp->blank = 0;
-		return;
-	}
-	end = min_t(u32, AE9_CAP_BLANK(rt->rate), rt->buffer_size - 1);
-	to = min(p, end);
-	if (to > done)
-		memset(rt->dma_area + frames_to_bytes(rt, done), 0, frames_to_bytes(rt, to - done));
-	cp->blank = to < end ? to | AE9_CAP_BLANK_ON : 0;
+	end = AE9_CAP_BLANK(rt->rate);
+	start = done % buf;
+	count = min((p + buf - start) % buf, end - done);
+	first = min(count, buf - start);
+	if (first)
+		memset(rt->dma_area + frames_to_bytes(rt, start), 0,
+		       frames_to_bytes(rt, first));
+	if (count > first)
+		memset(rt->dma_area, 0, frames_to_bytes(rt, count - first));
+	done += count;
+	cp->blank = done < end ? done | AE9_CAP_BLANK_ON : 0;
 }
 
 static int creative_ae9_cap_trigger(struct snd_pcm_substream *substream, int cmd)

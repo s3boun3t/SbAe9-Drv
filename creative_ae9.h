@@ -167,7 +167,7 @@ struct ae9_cap_pos {
 			 * AE9_CAP_NEXT_FIRST after the reset: the first
 			 * period's end */
 	u32	blank;	/* the mic only (input stream 0, ae9_cap_blank()):
-			 * frames of this start cleared so far |
+			 * frames of this start cleared across laps |
 			 * AE9_CAP_BLANK_ON while some are left; 0 = done
 			 * (the trigger start sets it, the pointer clears) */
 };
