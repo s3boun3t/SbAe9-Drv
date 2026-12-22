@@ -5,7 +5,8 @@
  * every build). chip->board is the card's board: the AE-9, the AE-7
  * (experimental, only with the option ae7=1; creative_ae7_core.c), or the
  * AE-5 / AE-5 Plus (experimental, only with the option ae5=1: the AE-7's
- * code with the AE-5's constants, board->ae5; creative_ae7_core.c).
+ * code with the AE-5's constants, board->ae5; creative_ae7_core.c),
+ * or the ZxR (experimental, selected by PCI address; creative_zxr_core.c).
  *
  * The AE-7's sequences are in creative_ae7_*.c, #included at the end of
  * the AE-9 file whose senders they use (seq.c, seq_run.c, pcm.c, fx.c,
@@ -97,6 +98,7 @@ struct snd_kcontrol;
  * these subsystems their own (no other card has them) */
 #define CREATIVE_SUBSYS_AE5	0x0051
 #define CREATIVE_SUBSYS_AE5_PLUS	0x0191
+#define CREATIVE_SUBSYS_ZXR_PCI	0x0033
 #define AE7_PLUGS		4	/* the AE-7's jacks that sense a plug (struct ae7_state) */
 
 /*
@@ -172,6 +174,7 @@ struct ae9_board {
 };
 
 extern const struct ae9_board ae9_board_ae9, ae9_board_ae7, ae9_board_ae5, ae9_board_ae5_plus;
+extern const struct ae9_board ae9_board_zxr;
 /*
  * creative_ae7_core.c: the option ae7= (0 leave an AE-7 alone, the
  * default; 1 run it; 2-5, the test kits' values, run it as 1) and the

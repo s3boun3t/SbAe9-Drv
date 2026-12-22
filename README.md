@@ -49,7 +49,8 @@ sudo ae9-ae5-enable      # then reboot
 
 `sudo ae9-ae5-enable --disable` gives the card back to the kernel's driver
 (nothing is parked), `--status` says which driver runs it. The Recon3D, Z
-and ZxR share the AE-5's PCI ID and are never taken.
+and ZxR share the AE-5's PCI ID. Neither the AE-5 option nor its udev
+rule selects them.
 
 **Restarting into Windows:** after the kernel's driver, a warm restart
 leaves Windows' DSP mode gritty until the power supply is switched off;
@@ -114,6 +115,12 @@ welcome.
 **For AE-9 owners:** nothing to do. Every card now has a read-only "Card
 Model" control (the card's name, for apps), and the driver has a new `ae7`
 option the AE-9 ignores. One Creative card per PC is the supported setup.
+
+## Sound Blaster ZxR (experimental)
+
+The integration branch adds an opt-in ZxR driver based on DarkNikGr's
+ZxR implementation and s3boun3t's capture and recovery fixes. See
+[docs/ZXR.md](docs/ZXR.md) for PCI selection and the validation matrix.
 
 ## 💣 Native DSD64, on by default
 

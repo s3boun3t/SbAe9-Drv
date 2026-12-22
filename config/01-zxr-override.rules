@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Run before the modalias loader in 80-drivers.rules. The helper checks
+# the opt-in PCI address from the kernel command line before any write.
+ACTION!="add", GOTO="zxr_handover_end"
+SUBSYSTEM!="pci", GOTO="zxr_handover_end"
+DRIVER!="", GOTO="zxr_handover_end"
+ATTR{vendor}=="0x1102", ATTR{device}=="0x0012", ATTR{subsystem_vendor}=="0x1102", ATTR{subsystem_device}=="0x0010|0x0033", RUN+="/usr/lib/udev/zxr-handover %k"
+LABEL="zxr_handover_end"

@@ -114,7 +114,19 @@ head-unit poll, volume display and knob.
   `pcm_dsd` on too if it's off). By hand:
   `echo "options snd-hda-codec-creative-ae9 ae7_dsd=1" | sudo tee /etc/modprobe.d/ae9-ae7-dsd.conf`.
 
-### Sound BlasterX AE-5 / AE-5 Plus (experimental, since 0.15.0)
+#### Sound Blaster ZxR (experimental)
+
+- `zxr` (unset): explicit PCI address to take over, when the device is
+  handed to the driver. See [ZXR.md](ZXR.md).
+- `zxr_d0_wait` (0): diagnostic 2-second D0 wait at initial probe.
+- `zxr_dsp_volume` (0, writable): experimental DSP volume path.
+- `zxr_volume_debug` (0, writable): log DAC volume readback.
+- `zxr_winfw` (0): experimental alternative Windows firmware image and
+  overlay, supplied locally by the user. Default uses Linux `ctefx.bin`.
+- `zxr_winfw_abi` (1): Windows boot and stream ABI experiment, effective
+  only with the Windows firmware loaded.
+
+## Sound BlasterX AE-5 / AE-5 Plus (experimental, since 0.15.0)
 
 - `ae5` (0): the experimental AE-5 and AE-5 Plus support
   ([AE5.md](AE5.md)). 0 = an AE-5 handed to the driver is left alone, with

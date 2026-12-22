@@ -101,6 +101,15 @@ FILES=(
     /etc/modprobe.d/ae5-override.conf
     /usr/local/share/creative-ae9/ae5/00-ae5-override.rules
     /usr/local/share/creative-ae9/ae5/ae5-override.conf
+    # ZxR profiles and udev hand-over (source installation).
+    /etc/udev/rules.d/01-zxr-override.rules
+    /etc/udev/rules.d/89-zxr-pipewire.rules
+    /usr/lib/udev/zxr-handover
+    /usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-output.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
+    /etc/wireplumber/wireplumber.conf.d/61-zxr-names.conf
+    /usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf
     # the AE-7 test kits' files
     /etc/modprobe.d/ae7-kit.conf
     /etc/modules-load.d/ae7-kit.conf

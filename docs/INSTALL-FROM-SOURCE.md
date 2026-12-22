@@ -163,6 +163,13 @@ sudo ae9-ae5-enable            # then reboot; --status shows what's installed, -
 `--disable` gives the AE-5 back to the kernel's driver (nothing is
 parked). Everything about the AE-5: [AE5.md](AE5.md).
 
+### Sound Blaster ZxR (experimental)
+
+The ZxR uses an explicit PCI address with the `zxr=` parameter and a
+per-device hand-over. The AE-7 and AE-5 opt-in helpers leave the ZxR alone.
+See [ZXR.md](ZXR.md#source-build-and-boot) for the boot addon, source
+profile installation and fallback to the kernel driver.
+
 ## 4. PipeWire profiles (stereo and 5.1)
 
 Without this PipeWire only gives the card its stereo fallback profiles. The
@@ -184,11 +191,13 @@ Blaster AE-7"), copied the same way, and so does the AE-5:
 named "Sound BlasterX AE-5" or "AE-5 Plus"). Each rule only acts on a card
 this driver runs, so all three are safe to install on any PC.
 
-The packages also start the AE-9's outputs (and the AE-7's since 0.13.0,
-the AE-5's since 0.15.0) at
--36 dB when WirePlumber has no saved volume for them: `config/50-ae9-safe-volume.conf` (WirePlumber 0.5,
-into `/usr/share/wireplumber/wireplumber.conf.d/`) or
-`config/51-ae9-safe-volume.lua` (WirePlumber 0.4's `main.lua.d`).
+The packages include `config/50-ae9-safe-volume.conf` for
+`/usr/share/wireplumber/wireplumber.conf.d/`. WirePlumber 0.5.14 and later
+use its -36 dB default for new routes on the AE-9, AE-7, AE-5 and ZxR.
+Earlier 0.5 versions use the global default. The legacy
+`config/51-ae9-safe-volume.lua` (WirePlumber 0.4's `main.lua.d`) uses a
+global default. Saved levels and mutes take precedence. Check the actual
+level before playback.
 
 `scripts/restore-stock-audio.sh` removes the driver and restores stock
 `snd_hda_intel` (and removes these files too, the AE-7's and AE-5's

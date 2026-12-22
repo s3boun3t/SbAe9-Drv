@@ -7,6 +7,18 @@ three cards: two with an ASMedia bridge, one with a Tsi381).
 Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
 opt-in (tested on two AE-5 Plus cards).
 
+## ZxR integration on 0.15.0 (experimental, opt-in)
+
+- Added Sound Blaster ZxR support based on DarkNikGr's implementation
+  and s3boun3t's ACM capture and recovery fixes.
+- Use the common 4 KiB BDL builder and capture position correction,
+  including the 3 ms initial mic blank. Retain ZxR DMA buffers when
+  stopping cannot be confirmed.
+- Restrict the ZxR debug command to approved reads and guard register
+  access during suspension and removal.
+- Package the ZxR desktop profiles and short labels, add analog 5.1,
+  and support compressed dependencies in the initramfs-tools addon.
+
 ## 0.15.0 (2026-12-22)
 The Sound BlasterX AE-5 and AE-5 Plus (experimental, opt-in), Mic Monitor
 and Line Out Virtualization on the AE-7, and fixes for every card: no DMA
@@ -22,7 +34,7 @@ needs SbAe9-SBC v0.31.0 or later).
   subsystem `0x0051` / `0x0191`), off by default: `sudo ae9-ae5-enable`
   turns it on from the next boot (option `ae5=1`), `--disable` gives the
   card back to the kernel's driver, `--status` says what runs it. The
-  Recon3D, Z and ZxR, which share the PCI ID, are never taken: the driver
+  Recon3D, Z and ZxR, which share the PCI ID, are not selected by the AE-5 option: the driver
   checks the AE-5's subsystem, its board ID and its codec's ID first.
   See [docs/AE5.md](docs/AE5.md).
 - Tested on one AE-5 Plus: playback in DSP mode (stereo, 5.1) and Direct

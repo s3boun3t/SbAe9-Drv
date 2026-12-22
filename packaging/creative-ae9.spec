@@ -64,6 +64,13 @@ install -D -m 644 config/creative-ae7.conf %{buildroot}%{_datadir}/alsa-card-pro
 # active for an AE-5 this driver runs
 install -D -m 644 config/89-ae5-pipewire.rules %{buildroot}%{_udevrulesdir}/89-ae5-pipewire.rules
 install -D -m 644 config/creative-ae5.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
+install -D -m 644 config/89-zxr-pipewire.rules %{buildroot}%{_udevrulesdir}/89-zxr-pipewire.rules
+install -D -m 644 config/01-zxr-override.rules %{buildroot}%{_udevrulesdir}/01-zxr-override.rules
+install -D -m 755 scripts/zxr-early-probe.sh %{buildroot}%{_prefix}/lib/udev/zxr-handover
+install -D -m 644 config/creative-zxr.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+install -d %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths
+install -m 644 config/creative-zxr-output.conf config/creative-zxr-direct.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/paths/
+install -D -m 644 config/61-zxr-names.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/61-zxr-names.conf
 install -D -m 644 config/ae7/00-ae7-override.rules %{buildroot}%{_datadir}/%{name}/ae7/00-ae7-override.rules
 install -D -m 644 config/ae7/ae7-override.conf %{buildroot}%{_datadir}/%{name}/ae7/ae7-override.conf
 # the AE-5's opt-in pair (experimental, 0.15), inactive until ae9-ae5-enable
@@ -121,15 +128,22 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_udevrulesdir}/89-ae9-pipewire.rules
 %{_udevrulesdir}/89-ae7-pipewire.rules
 %{_udevrulesdir}/89-ae5-pipewire.rules
+%{_udevrulesdir}/89-zxr-pipewire.rules
+%{_udevrulesdir}/01-zxr-override.rules
+%{_prefix}/lib/udev/zxr-handover
 %{_modprobedir}/ae9-override.conf
 %{_prefix}/lib/dracut/dracut.conf.d/ae9-omit.conf
 %{_prefix}/lib/modules-load.d/creative-ae9.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
+%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+%{_datadir}/alsa-card-profile/mixer/paths/creative-zxr-output.conf
+%{_datadir}/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/wireplumber.conf.d
 %{_datadir}/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
+%{_datadir}/wireplumber/wireplumber.conf.d/61-zxr-names.conf
 %{_bindir}/ae9-get-firmware
 %{_bindir}/ae9-full-dump
 %{_bindir}/ae9-dsp-snapshot
