@@ -322,6 +322,8 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 	/* not under a verb that is being sent or waited for: it reads the
 	 * ring through corb_buf and rirb_buf, cleared below */
 	mutex_lock(&chip->corb_mutex);
+	if (!chip->corb_buf && !chip->rirb_buf)
+		goto out;
 	/* Disable CORB DMA */
 	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0);
 	/* Disable RIRB DMA */
@@ -353,6 +355,7 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 	chip->corb_dma = 0;
 	chip->rirb_buf = NULL;
 	chip->rirb_dma = 0;
+	out:
 	mutex_unlock(&chip->corb_mutex);
 }
 

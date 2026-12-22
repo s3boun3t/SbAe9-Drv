@@ -6415,10 +6415,14 @@ static int creative_ae9_hw_bringup_retry(struct creative_chip *chip, const char 
 static void ae9_dma_detach(struct creative_chip *chip)
 {
 	u32 ctl;
+	u16 command;
+	bool master_off;
 	unsigned int i;
 	bool safe = pci_dev_is_disconnected(chip->pci);
 
 	pci_clear_master(chip->pci);
+	master_off = !pci_read_config_word(chip->pci, PCI_COMMAND, &command) &&
+		     command != U16_MAX && !(command & PCI_COMMAND_MASTER);
 	if (!safe && chip->pci->current_state == PCI_D0) {
 		ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 		if (ctl != U32_MAX) {
@@ -6432,6 +6436,17 @@ static void ae9_dma_detach(struct creative_chip *chip)
 				udelay(10);
 			}
 		}
+	}
+	/* A PCIe function reset is a last fence after transaction drain.
+	 * Probe/remove hold the PCI device lock. Avoid a bridge reset on
+	 * a shared bus or attempting config-space recovery on legacy PCI.
+	 */
+	if (!safe && READ_ONCE(chip->dma_fault) && master_off &&
+	    pci_is_pcie(chip->pci) && creative_ae9_alone_on_bus(chip->pci) &&
+	    pci_wait_for_pending_transaction(chip->pci) &&
+	    !pci_reset_function_locked(chip->pci)) {
+		pci_clear_master(chip->pci);
+		safe = true;
 	}
 	if (safe) {
 		creative_ae9_release_retained_dma(chip);

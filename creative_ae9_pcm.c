@@ -208,15 +208,25 @@ int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in,
 {
 	void __iomem *reg = chip->hda_regs + base + AZX_REG_SD_CTL;
 	bool in_ok, out_ok;
-	u32 v_in = 0, v_out = 0;
+	u32 v_in = 0, v_out = 0, ctl;
+
+	ctl = readl(reg);
+	if (ctl == U32_MAX)
+		goto inaccessible;
+	if (ctl & SD_CTL_DMA_START) {
+		writel(ctl & SD_CTL_WMASK & ~SD_CTL_DMA_START, reg);
+		wmb();
+		if (!ae9_sd_wait_stopped(chip, base, why))
+			goto inaccessible;
+	}
 
 	writel(in, reg);
 	wmb();
 	if (in_us)
 		udelay(in_us);
 	in_ok = ae9_sd_srst_wait(reg, true, &v_in);
-	if (!in_ok && v_in == ~0U && creative_ae9_gone(chip, why))
-		return -ENODEV;
+	if (!in_ok && v_in == U32_MAX)
+		goto inaccessible;
 	writel(out, reg);
 	wmb();
 	if (out_us)
@@ -224,12 +234,18 @@ int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in,
 	out_ok = ae9_sd_srst_wait(reg, false, &v_out);
 	if (in_ok && out_ok)
 		return 0;
-	if (!out_ok && v_out == ~0U && creative_ae9_gone(chip, why))
-		return -ENODEV;
+	if (!out_ok && v_out == U32_MAX)
+		goto inaccessible;
 	chip->sd_reset_unconfirmed++;
 	dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x reset not confirmed (%s): SRST %s (ctl 0x%08x); %u so far\n",
 			     base, why, !in_ok ? "never read 1" : "still 1 after the reset's end",
 			     !in_ok ? v_in : v_out, chip->sd_reset_unconfirmed);
+	return -EIO;
+
+inaccessible:
+	if (pci_dev_is_disconnected(chip->pci))
+		return -ENODEV;
+	creative_ae9_dma_fault(chip);
 	return -EIO;
 }
 
@@ -330,6 +346,8 @@ static int ae9_pcm_release_bdl(struct creative_chip *chip,
 void creative_ae9_release_retained_dma(struct creative_chip *chip)
 {
 	unsigned int i;
+
+	creative_ae9_release_transfers(chip);
 
 	for (i = 0; i < ARRAY_SIZE(chip->retained); i++) {
 		struct ae9_retained_dma *held = &chip->retained[i];
@@ -573,7 +591,14 @@ void creative_ae9_dead_work(struct work_struct *w)
 	unsigned int i, dir, n = 0;
 
 	if (READ_ONCE(chip->dma_fault)) {
+		u16 command;
+
 		pci_clear_master(chip->pci);
+		if (!pci_dev_is_disconnected(chip->pci) &&
+		    (pci_read_config_word(chip->pci, PCI_COMMAND, &command) ||
+		     command == U16_MAX || (command & PCI_COMMAND_MASTER)))
+			dev_err(chip->dev, "DMA fault: PCI master disable unconfirmed\n");
+		creative_ae9_dma_quiesce(chip);
 		creative_ae9_dead_notify(chip);
 		creative_ae9_health_notify(chip);
 	}

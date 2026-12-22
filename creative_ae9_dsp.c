@@ -1428,12 +1428,50 @@ static const struct ae9_dsp_image_seg *seg_next(const struct ae9_dsp_image_seg *
 /* Program and start a DSP transfer stream (descriptor at BAR0 + sdoff,
  * stream tag) over the prepared buffer. Its reset not confirmed
  * (creative_ae9_sd_reset(), logged): not started, an error. */
+/* Keep coherent transfer buffers under the same controller lifetime as
+ * PCM allocations. A fault latches out all further transfers.
+ */
+static void ae9_retain_transfer(struct creative_chip *chip, unsigned int base,
+				void *buf, dma_addr_t buf_dma, size_t buf_size,
+				void *bdl, dma_addr_t bdl_dma, size_t bdl_size)
+{
+	struct ae9_retained_transfer *held =
+		&chip->retained_transfer[(base - 0x80) / 0x20];
+
+	*held = (struct ae9_retained_transfer) {
+		.buf = buf, .buf_dma = buf_dma, .buf_size = buf_size,
+		.bdl = bdl, .bdl_dma = bdl_dma, .bdl_size = bdl_size,
+	};
+	creative_ae9_dma_fault(chip);
+	atomic_inc(&chip->bdl_leaks);
+	creative_ae9_health_notify(chip);
+}
+
+void creative_ae9_release_transfers(struct creative_chip *chip)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(chip->retained_transfer); i++) {
+		struct ae9_retained_transfer *held = &chip->retained_transfer[i];
+
+		if (held->buf)
+			dma_free_coherent(chip->dev, held->buf_size, held->buf, held->buf_dma);
+		if (held->bdl)
+			dma_free_coherent(chip->dev, held->bdl_size, held->bdl, held->bdl_dma);
+		memset(held, 0, sizeof(*held));
+	}
+}
+
 static int xfer_stream_run(struct creative_chip *chip, unsigned int sdoff,
 			   unsigned int tag, dma_addr_t bdl_dma)
 {
 	void __iomem *sd = chip->hda_regs + sdoff;
-	int err = creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 50, 50,
-					"DSP transfer start");
+	int err;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	err = creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 50, 50,
+				    "DSP transfer start");
 
 	if (err)
 		return err;
@@ -1472,6 +1510,9 @@ static bool xfer_stream_stop(struct creative_chip *chip, unsigned int sdoff,
 		udelay(10);
 	}
 	if (ctl & SD_CTL_DMA_START) {
+		if (pci_dev_is_disconnected(chip->pci))
+			return true;
+		creative_ae9_dma_fault(chip);
 		/* still fetching: leave it alone; the caller must not free
 		 * its buffers (2026-11-07 14:45:14: freed under a running
 		 * stream, the card wrote into them, IOMMU faults, dead DSP) */
@@ -1481,7 +1522,11 @@ static bool xfer_stream_stop(struct creative_chip *chip, unsigned int sdoff,
 	}
 	/* RUN reads 0: the buffers are safe whatever the reset's outcome
 	 * (not confirmed: logged and counted there) */
-	creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 0, 0, "DSP transfer stop");
+	if (creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 0, 0,
+				  "DSP transfer stop")) {
+		creative_ae9_dma_fault(chip);
+		return false;
+	}
 	writel(0, sd + AZX_REG_SD_BDLPL);
 	writel(0, sd + AZX_REG_SD_BDLPU);
 	readl(sd + AZX_REG_SD_CTL);	/* flush the posted writes */
@@ -1492,7 +1537,7 @@ static int dsp_overlay_xfer_once(struct creative_chip *chip, u32 *chan_out);
 
 static int dsp_overlay_xfer(struct creative_chip *chip, u32 *chan_out)
 {
-	if (chip->card_gone)
+	if (creative_ae9_dead(chip))
 		return -ENODEV;
 	return dsp_overlay_xfer_once(chip, chan_out);
 }
@@ -1644,9 +1689,9 @@ out:
 	 * stream first (its one chance to free a stuck engine), and these
 	 * buffers stay out of reach (never seen in 323 boots, 2026-11-15) */
 	if (stuck) {
-		dev_warn(chip->dev, "overlay: the transfer stream didn't stop; its buffer and BDL are kept, not freed (%d kept)\n",
-			 atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
+		ae9_retain_transfer(chip, OVL_SD, buf, buf_dma,
+				    ae9_dma_size(chip, OVL_BUF_BYTES), bdl, bdl_dma,
+				    ae9_dma_size(chip, 16 * OVL_BDL_ENTRIES));
 	}
 	if (buf && !stuck)
 		dma_free_coherent(chip->dev, ae9_dma_size(chip, OVL_BUF_BYTES), buf, buf_dma);
@@ -2101,7 +2146,9 @@ inval:
 out:
 	if (!stopped) {
 		/* the card may still read/write them: never free (small leak) */
-		dev_err(chip->dev, "headphone profile: transfer stream didn't stop; keeping its buffers\n");
+		ae9_retain_transfer(chip, HPEQ_SD, buf, buf_dma,
+				    ae9_dma_size(chip, OVL_BUF_BYTES), bdl, bdl_dma,
+				    ae9_dma_size(chip, 16 * OVL_BDL_ENTRIES));
 		/* armed and possibly still moving: not a "retry is safe" case (B3) */
 		ret = -EREMOTEIO;
 	} else {
@@ -2717,33 +2764,31 @@ static int dma_prepare(struct ae9_dma_engine *dma)
 	return 0;
 }
 
-static void dma_cleanup(struct ae9_dma_engine *dma)
+static int dma_cleanup(struct ae9_dma_engine *dma)
 {
 	struct creative_chip *chip = dma->chip;
-	u32 ctl;
+	unsigned int base = DSPLOAD_STREAM_BASE;
+	int err;
 
-	ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL) & SD_CTL_WMASK;
-	writel(ctl & ~SD_CTL_DMA_START,
-	       chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
-	wmb();
-	/* Windows resets the download stream right after the transfer. Not
-	 * confirmed (logged): the stream may still fetch them, so the buffers
-	 * are kept, a small leak, as ae9_bdl_may_free() keeps a BDL */
-	if (creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE, SD_CTL_STREAM_RESET, 0, 50, 50,
-				  "firmware download end") == -EIO) {
-		dev_warn(chip->dev, "dspxfr: the download stream's buffers are kept, not freed (%d kept)\n",
-			 atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
-		dma->buf = dma->bdl = NULL;
-		return;
+	if (!dma->buf && !dma->bdl)
+		return 0;
+	err = creative_ae9_sd_reset(chip, base, SD_CTL_STREAM_RESET, 0,
+				    50, 50, "firmware download end");
+	if (err && !pci_dev_is_disconnected(chip->pci)) {
+		ae9_retain_transfer(chip, base, dma->buf, dma->buf_dma,
+				    ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
+				    dma->bdl, dma->bdl_dma,
+				    ae9_dma_size(chip, DSPLOAD_BDL_BYTES));
+	} else {
+		if (dma->buf)
+			dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
+					  dma->buf, dma->buf_dma);
+		if (dma->bdl)
+			dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES),
+					  dma->bdl, dma->bdl_dma);
 	}
-	if (dma->buf)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE), dma->buf,
-				  dma->buf_dma);
-	if (dma->bdl)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES), dma->bdl,
-				  dma->bdl_dma);
 	dma->buf = dma->bdl = NULL;
+	return err;
 }
 
 static void dma_run(struct ae9_dma_engine *dma, bool run)
@@ -2751,6 +2796,12 @@ static void dma_run(struct ae9_dma_engine *dma, bool run)
 	struct creative_chip *chip = dma->chip;
 	u32 ctl = readl(chip->hda_regs + DSPLOAD_STREAM_BASE + AZX_REG_SD_CTL);
 
+	if (run && creative_ae9_dead(chip))
+		return;
+	if (ctl == U32_MAX) {
+		creative_ae9_dma_fault(chip);
+		return;
+	}
 	if (run)
 		ctl |= SD_CTL_DMA_START;
 	else
@@ -2993,8 +3044,10 @@ static int dspxfr_image(struct creative_chip *chip,
 	unsigned short hda_format;
 	unsigned int response, port_map_mask = 0;
 	unsigned int dma_chan = 0;
-	int status;
+	int status, cleanup_status;
 
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
 	memset(&dma, 0, sizeof(dma));
 	dma.chip = chip;
 	hda_format = ae9_hda_format(sample_rate, channels);
@@ -3061,8 +3114,8 @@ static int dspxfr_image(struct creative_chip *chip,
 	dspxfr_cleanup_verb(chip, VENDOR_CHIPIO_PORT_FREE_SET, 0x10, "port free");
 	dspxfr_cleanup_verb(chip, 0x706, 0, "unbind");
 exit:
-	dma_cleanup(&dma);
-	return status;
+	cleanup_status = dma_cleanup(&dma);
+	return status ?: cleanup_status;
 }
 
 static int dspload_image(struct creative_chip *chip,
