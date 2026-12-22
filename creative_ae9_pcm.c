@@ -153,7 +153,7 @@ static bool ae9_sd_wait_stopped(struct creative_chip *chip, unsigned int base, c
 		 * more reads of a maybe-dead card (this runs in trigger STOP
 		 * too, with IRQs off) (ultrareview 2, #2) */
 		if (c == 0xffffffff) {
-			if (chip->card_gone)
+			if (pci_dev_is_disconnected(chip->pci))
 				return true;
 			c = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 			if (c == 0xffffffff)
@@ -248,28 +248,98 @@ static bool ae9_bdl_may_free(struct creative_chip *chip, unsigned int base,
 			     dma_addr_t bdl, const char *what)
 {
 	void __iomem *sd = chip->hda_regs + base;
-	u32 lo = readl(sd + AZX_REG_SD_BDLPL), hi = readl(sd + AZX_REG_SD_BDLPU);
-	u32 want = lower_32_bits(bdl) & ~0x7fU, want_al = lower_32_bits(ALIGN(bdl, 128)) & ~0x7fU;
+	u32 lo, hi;
+	u32 want = lower_32_bits(bdl) & ~0x7fU;
+	u32 want_al = lower_32_bits(ALIGN(bdl, 128)) & ~0x7fU;
 
-	if (lo == 0xffffffff || hi == 0xffffffff) {
-		/* off the bus: nothing can fetch it any more; else a bad read
-		 * (a bridge glitch): don't guess, keep it */
-		if (creative_ae9_gone(chip, what))
-			return true;
-		dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x registers unreadable (%s): its BDL is kept, not freed (%d kept)\n",
-				     base, what, atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
-		return false;
-	} else if (hi != upper_32_bits(bdl) ||
-		   ((lo & ~0x7fU) != want && (lo & ~0x7fU) != want_al)) {
-		return true;	/* the descriptor doesn't use this BDL */
-	} else if (ae9_sd_wait_stopped(chip, base, what)) {
+	if (pci_dev_is_disconnected(chip->pci))
 		return true;
-	}
-	dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x didn't stop (%s): its BDL is kept, not freed (%d kept)\n",
-			     base, what, atomic_inc_return(&chip->bdl_leaks));
-	creative_ae9_health_notify(chip);
+	if (chip->pci->current_state != PCI_D0)
+		goto unsafe;
+	lo = readl(sd + AZX_REG_SD_BDLPL);
+	hi = readl(sd + AZX_REG_SD_BDLPU);
+	if (lo == U32_MAX || hi == U32_MAX)
+		goto unsafe;
+	if (hi != upper_32_bits(bdl) ||
+	    ((lo & ~0x7fU) != want && (lo & ~0x7fU) != want_al))
+		return true;
+	if (ae9_sd_wait_stopped(chip, base, what))
+		return true;
+
+unsafe:
+	creative_ae9_dma_fault(chip);
 	return false;
+}
+
+/*
+ * ALSA may release/reallocate the buffer even after hw_free failed.
+ * Transfer both allocations to the controller's retained SD slot before
+ * returning. No memory allocation is needed in this error path.
+ */
+static void ae9_retain_audio(struct snd_pcm_substream *substream,
+			     struct ae9_retained_dma *held)
+{
+	struct snd_dma_buffer *audio = substream->runtime->dma_buffer_p;
+
+	if (!audio)
+		return;
+	held->audio = *audio;
+	snd_pcm_set_runtime_buffer(substream, NULL);
+	mutex_lock(&substream->pcm->card->memory_mutex);
+	substream->pcm->card->total_pcm_alloc_bytes -= audio->bytes;
+	mutex_unlock(&substream->pcm->card->memory_mutex);
+	if (audio == &substream->dma_buffer) {
+		audio->area = NULL;
+		audio->bytes = 0;
+	} else {
+		kfree(audio);
+	}
+}
+
+/* The descriptor is owned by a single open PCM. After an unsafe release
+ * dma_fault makes every subsequent hw_params fail until detach.
+ */
+static int ae9_pcm_release_bdl(struct creative_chip *chip,
+			       struct snd_pcm_substream *substream,
+			       unsigned int base, void **raw, void **bdl,
+			       dma_addr_t addr, size_t size)
+{
+	struct ae9_retained_dma *held = &chip->retained[(base - 0x80) / 0x20];
+	int err = 0;
+
+	if (!*raw)
+		return 0;
+	if (ae9_bdl_may_free(chip, base, addr, "PCM buffer release")) {
+		dma_free_coherent(chip->dev, size, *raw, addr);
+	} else {
+		held->bdl = *raw;
+		held->addr = addr;
+		held->size = size;
+		if (substream)
+			ae9_retain_audio(substream, held);
+		atomic_inc(&chip->bdl_leaks);
+		creative_ae9_health_notify(chip);
+		err = -EIO;
+	}
+	*raw = NULL;
+	*bdl = NULL;
+	return err;
+}
+
+/* Only after a controller reset or PCI disconnection is confirmed. */
+void creative_ae9_release_retained_dma(struct creative_chip *chip)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(chip->retained); i++) {
+		struct ae9_retained_dma *held = &chip->retained[i];
+
+		if (held->audio.area)
+			snd_dma_free_pages(&held->audio);
+		if (held->bdl)
+			dma_free_coherent(chip->dev, held->size, held->bdl, held->addr);
+		memset(held, 0, sizeof(*held));
+	}
 }
 
 /*
@@ -293,16 +363,6 @@ static void ae9_dma_trace_prep(struct creative_chip *chip, const char *what, uns
 		 (unsigned long long)bdl, entries, rt->periods);
 }
 
-static void ae9_dma_dump_bdl(struct creative_chip *chip, const char *name, void *bdl, dma_addr_t dma)
-{
-	if (!bdl)
-		return;
-	dev_err(chip->dev, "dma dump: %s BDL 0x%llx: entry 0 0x%llx+%u, entry 1 0x%llx+%u\n",
-		name, (unsigned long long)ALIGN(dma, 128),
-		(unsigned long long)le64_to_cpu(*(__le64 *)bdl), le32_to_cpu(*(__le32 *)(bdl + 8)),
-		(unsigned long long)le64_to_cpu(*(__le64 *)(bdl + 16)), le32_to_cpu(*(__le32 *)(bdl + 24)));
-}
-
 /* stream descriptors from GCAP (input + output + bidirectional), capped at
  * the 30 the register map has room for; 0 if the controller reads all-ones
  * (ultrareview 2, #8: dma_dump and dma_quiesce shared this) */
@@ -319,7 +379,6 @@ void creative_ae9_dma_dump(struct creative_chip *chip, const char *why)
 {
 	u16 g = readw(chip->hda_regs + AZX_REG_GCAP);
 	unsigned int n, i;
-	static const char * const xname[3] = { "optical in", "What U Hear", "rear RCA in" };
 
 	if (g == 0xffff) {
 		dev_err(chip->dev, "dma dump (%s): the controller reads all ones\n", why);
@@ -345,11 +404,25 @@ void creative_ae9_dma_dump(struct creative_chip *chip, const char *why)
 			readl(chip->hda_regs + base + AZX_REG_SD_BDLPU), bdl,
 			ctl & SD_CTL_DMA_START ? " RUN" : "");
 	}
-	ae9_dma_dump_bdl(chip, "playback", chip->playback_bdl, chip->playback_bdl_dma);
-	ae9_dma_dump_bdl(chip, "optical out", chip->opt_bdl, chip->opt_bdl_dma);
-	ae9_dma_dump_bdl(chip, "mic", chip->cap_bdl, chip->cap_bdl_dma);
-	for (i = 0; i < 3; i++)
-		ae9_dma_dump_bdl(chip, xname[i], chip->xcap[i].bdl, chip->xcap[i].bdl_dma);
+
+}
+
+/*
+ * Called under a PCM stream lock or corb_mutex. Latch the failure before
+ * queuing process-context recovery: ALSA may ignore a STOP error.
+ */
+void creative_ae9_dma_fault(struct creative_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	if (!chip->dma_fault) {
+		WRITE_ONCE(chip->dma_fault, true);
+		WRITE_ONCE(chip->card_hung, true);
+		if (!chip->unloading)
+			schedule_work(&chip->dead_work);
+	}
+	spin_unlock_irqrestore(&chip->lock, flags);
 }
 
 /*
@@ -367,21 +440,31 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 	unsigned long flags;
 	u32 ctl;
 
-	if (g == 0xffff)
+	if (g == 0xffff) {
+		if (!pci_dev_is_disconnected(chip->pci))
+			creative_ae9_dma_fault(chip);
 		return;
+	}
 	n = ae9_sd_count(g);
 	for (i = 0; i < n; i++) {
 		unsigned int base = 0x80 + i * 0x20;
 
 		ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 		/* all ones: a bad read, nothing to write back */
-		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
+		if (ctl == ~0U) {
+			if (!pci_dev_is_disconnected(chip->pci))
+				creative_ae9_dma_fault(chip);
+			continue;
+		}
+		if (!(ctl & SD_CTL_DMA_START))
 			continue;
 		/* RUN, IOCE, FEIE, DEIE off */
 		writel(ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c),
 		       chip->hda_regs + base + AZX_REG_SD_CTL);
-		ae9_sd_wait_stopped(chip, base, "at the hang");
-		stopped |= 1u << i;
+		if (ae9_sd_wait_stopped(chip, base, "at the hang"))
+			stopped |= BIT(i);
+		else
+			creative_ae9_dma_fault(chip);
 	}
 	/* no stream interrupts either (keep CIE/GIE for the controller);
 	 * chip->lock against a stream start's read-modify-write */
@@ -401,19 +484,29 @@ unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char
 {
 	unsigned int n, i, stopped = 0;
 	u32 ctl;
+	u16 g = creative_hda_readw(chip, AZX_REG_GCAP);
 
-	n = ae9_sd_count(creative_hda_readw(chip, AZX_REG_GCAP));
+	if (g == U16_MAX && !pci_dev_is_disconnected(chip->pci))
+		creative_ae9_dma_fault(chip);
+	n = ae9_sd_count(g);
 	for (i = 0; i < n; i++) {
 		unsigned int base = 0x80 + i * 0x20;
 
 		ctl = creative_hda_readl(chip, base + AZX_REG_SD_CTL);
-		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
+		if (ctl == ~0U) {
+			if (!pci_dev_is_disconnected(chip->pci))
+				creative_ae9_dma_fault(chip);
+			continue;
+		}
+		if (!(ctl & SD_CTL_DMA_START))
 			continue;
 		/* RUN, IOCE, FEIE, DEIE off */
 		creative_hda_writel(chip, base + AZX_REG_SD_CTL,
 				    ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c));
-		ae9_sd_wait_stopped(chip, base, why);
-		stopped |= BIT(i);
+		if (ae9_sd_wait_stopped(chip, base, why))
+			stopped |= BIT(i);
+		else
+			creative_ae9_dma_fault(chip);
 	}
 	return stopped;
 }
@@ -434,6 +527,8 @@ unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip)
 	u32 gctl = creative_hda_readl(chip, AZX_REG_GCTL);
 	unsigned int t, stopped;
 
+	if (gctl == ~0U && !pci_dev_is_disconnected(chip->pci))
+		creative_ae9_dma_fault(chip);
 	if (gctl == ~0U || !(gctl & AZX_GCTL_RESET))
 		return 0;
 	stopped = creative_ae9_sd_stop_running(chip, "before the bus reset");
@@ -452,9 +547,11 @@ unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip)
 
 		if (!(corb & AZX_CORBCTL_RUN) && !(rirb & AZX_RBCTL_DMA_EN))
 			break;
-		if (t == 99)
+		if (t == 99) {
+			creative_ae9_dma_fault(chip);
 			dev_warn(chip->dev, "before the bus reset: the command rings didn't stop in 1 ms (CORBCTL 0x%02x, RIRBCTL 0x%02x)\n",
 				 corb, rirb);
+		}
 		udelay(10);
 	}
 	creative_hda_writel(chip, AZX_REG_INTCTL, 0);
@@ -475,6 +572,11 @@ void creative_ae9_dead_work(struct work_struct *w)
 	struct snd_pcm_substream *ss;
 	unsigned int i, dir, n = 0;
 
+	if (READ_ONCE(chip->dma_fault)) {
+		pci_clear_master(chip->pci);
+		creative_ae9_dead_notify(chip);
+		creative_ae9_health_notify(chip);
+	}
 	for (i = 0; i < chip->npcms; i++) {
 		struct snd_pcm *pcm = chip->pcms[i];
 
@@ -604,10 +706,15 @@ static int creative_ae9_stream_start(struct creative_chip *chip,
 		return -ENODEV;
 	}
 	intctl = readl(chip->hda_regs + AZX_REG_INTCTL);
+	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
+	if (intctl == U32_MAX || ctl == U32_MAX) {
+		spin_unlock_irqrestore(&chip->lock, flags);
+		creative_ae9_dma_fault(chip);
+		return -EIO;
+	}
 	intctl |= (1 << stream_idx);
 	writel(intctl, chip->hda_regs + AZX_REG_INTCTL);
 
-	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 	ctl &= ~SD_CTL_STREAM_RESET;
 	ctl |= SD_CTL_DMA_START | 0x04;  /* DMA_START + IOCE (period interrupt) */
 	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
@@ -616,16 +723,22 @@ static int creative_ae9_stream_start(struct creative_chip *chip,
 	return 0;
 }
 
-static void creative_ae9_stream_stop(struct creative_chip *chip,
-				      unsigned int base)
+static int creative_ae9_stream_stop(struct creative_chip *chip,
+				     unsigned int base)
 {
-	u32 ctl;
+	u32 ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 
-	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-	ctl &= ~SD_CTL_DMA_START;
-	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
-	wmb();
-	ae9_sd_wait_stopped(chip, base, "after stop");
+	if (ctl != U32_MAX) {
+		writel(ctl & SD_CTL_WMASK & ~SD_CTL_DMA_START,
+		       chip->hda_regs + base + AZX_REG_SD_CTL);
+		wmb();
+		if (ae9_sd_wait_stopped(chip, base, "after stop"))
+			return 0;
+	} else if (pci_dev_is_disconnected(chip->pci)) {
+		return 0;
+	}
+	creative_ae9_dma_fault(chip);
+	return -EIO;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2052,7 +2165,8 @@ static int creative_ae9_pcm_close(struct snd_pcm_substream *substream)
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 
 	chip->substream = NULL;
-	chip->playback_substream = NULL;
+	WRITE_ONCE(chip->playback_substream, NULL);
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	/* relay_engaged stays set — relay remains engaged until driver shutdown */
 	return 0;
 }
@@ -2068,15 +2182,13 @@ static int creative_ae9_pcm_hw_params(struct snd_pcm_substream *substream,
 	size_t alloc_size;
 	int ret;
 
-	if (chip->playback_bdl_raw) {
-		if (ae9_bdl_may_free(chip, chip->playback_stream_base, chip->playback_bdl_dma,
-				     "playback hw_params"))
-			dma_free_coherent(chip->dev, chip->playback_bdl_size,
-					  chip->playback_bdl_raw,
-					  chip->playback_bdl_dma);
-		chip->playback_bdl_raw = NULL;
-		chip->playback_bdl = NULL;
-	}
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	ret = ae9_pcm_release_bdl(chip, substream, chip->playback_stream_base,
+				  &chip->playback_bdl_raw, &chip->playback_bdl,
+				  chip->playback_bdl_dma, chip->playback_bdl_size);
+	if (ret)
+		return ret;
 
 	/* DSD: the buffer holds 12-byte link frames, not ALSA's 8-byte ones */
 	if (params_format(hw_params) == SNDRV_PCM_FORMAT_DSD_U32_BE)
@@ -2120,7 +2232,6 @@ static int creative_ae9_pcm_hw_params(struct snd_pcm_substream *substream,
 	chip->playback_bdl_size = alloc_size;
 
 	chip->playback_bdl = PTR_ALIGN(chip->playback_bdl_raw, 128);
-	chip->playback_bdl_dma = ALIGN(chip->playback_bdl_dma, 128);
 
 	chip->playback_period_size = params_period_bytes(hw_params);
 
@@ -2152,15 +2263,9 @@ static int creative_ae9_pcm_hw_free(struct snd_pcm_substream *substream)
 		chip->pcm_start_sent = 0;
 	}
 
-	if (chip->playback_bdl_raw) {
-		if (ae9_bdl_may_free(chip, chip->playback_stream_base, chip->playback_bdl_dma,
-				     "playback hw_free"))
-			dma_free_coherent(chip->dev, chip->playback_bdl_size,
-					  chip->playback_bdl_raw,
-					  chip->playback_bdl_dma);
-		chip->playback_bdl_raw = NULL;
-		chip->playback_bdl = NULL;
-	}
+	ae9_pcm_release_bdl(chip, substream, chip->playback_stream_base,
+				  &chip->playback_bdl_raw, &chip->playback_bdl,
+				  chip->playback_bdl_dma, chip->playback_bdl_size);
 
 	return snd_pcm_lib_free_pages(substream);
 }
@@ -2386,8 +2491,7 @@ static int creative_ae9_pcm_trigger(struct snd_pcm_substream *substream,
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 		if (dsd)
 			ae9_dsd_run(chip, false);
-		creative_ae9_stream_stop(chip, base);	/* stop block at hw_free */
-		break;
+		return creative_ae9_stream_stop(chip, base);	/* stop block at hw_free */
 	default:
 		return -EINVAL;
 	}
@@ -2519,14 +2623,13 @@ static int creative_ae9_opt_hw_params(struct snd_pcm_substream *substream,
 	size_t alloc_size;
 	int ret;
 
-	if (chip->opt_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
-				     "optical out hw_params"))
-			dma_free_coherent(chip->dev, chip->opt_bdl_size,
-					  chip->opt_bdl_raw, chip->opt_bdl_dma);
-		chip->opt_bdl_raw = NULL;
-		chip->opt_bdl = NULL;
-	}
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	ret = ae9_pcm_release_bdl(chip, substream, CREATIVE_OPT_STREAM_BASE,
+				  &chip->opt_bdl_raw, &chip->opt_bdl,
+				  chip->opt_bdl_dma, chip->opt_bdl_size);
+	if (ret)
+		return ret;
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
@@ -2550,14 +2653,9 @@ static int creative_ae9_opt_hw_free(struct snd_pcm_substream *substream)
 
 	chip->opt_format = 0;
 	ae9_spdif_out_apply(chip);
-	if (chip->opt_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
-				     "optical out hw_free"))
-			dma_free_coherent(chip->dev, chip->opt_bdl_size,
-					  chip->opt_bdl_raw, chip->opt_bdl_dma);
-		chip->opt_bdl_raw = NULL;
-		chip->opt_bdl = NULL;
-	}
+	ae9_pcm_release_bdl(chip, substream, CREATIVE_OPT_STREAM_BASE,
+				  &chip->opt_bdl_raw, &chip->opt_bdl,
+				  chip->opt_bdl_dma, chip->opt_bdl_size);
 	return snd_pcm_lib_free_pages(substream);
 }
 
@@ -2890,15 +2988,12 @@ static int creative_ae9_cap_close(struct snd_pcm_substream *substream)
 	return 0;
 }
 
-static void creative_ae9_cap_bdl_free(struct creative_chip *chip)
+static int creative_ae9_cap_bdl_free(struct creative_chip *chip,
+				      struct snd_pcm_substream *substream)
 {
-	if (chip->cap_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_CAP_STREAM_BASE, chip->cap_bdl_dma, "mic BDL free"))
-			dma_free_coherent(chip->dev, chip->cap_bdl_size,
-					  chip->cap_bdl_raw, chip->cap_bdl_dma);
-		chip->cap_bdl_raw = NULL;
-		chip->cap_bdl = NULL;
-	}
+	return ae9_pcm_release_bdl(chip, substream, CREATIVE_CAP_STREAM_BASE,
+				   &chip->cap_bdl_raw, &chip->cap_bdl,
+				   chip->cap_bdl_dma, chip->cap_bdl_size);
 }
 
 static int creative_ae9_cap_hw_params(struct snd_pcm_substream *substream,
@@ -2908,7 +3003,11 @@ static int creative_ae9_cap_hw_params(struct snd_pcm_substream *substream,
 	dma_addr_t dma;
 	int ret;
 
-	creative_ae9_cap_bdl_free(chip);
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	ret = creative_ae9_cap_bdl_free(chip, substream);
+	if (ret)
+		return ret;
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
@@ -2938,7 +3037,7 @@ static int creative_ae9_cap_hw_free(struct snd_pcm_substream *substream)
 		msleep(30);
 		creative_ae9_cv_route(chip, false);
 	}
-	creative_ae9_cap_bdl_free(chip);
+	creative_ae9_cap_bdl_free(chip, substream);
 	return snd_pcm_lib_free_pages(substream);
 }
 
@@ -3399,16 +3498,13 @@ static int creative_ae9_xcap_close(struct snd_pcm_substream *substream)
 	return 0;
 }
 
-static void creative_ae9_xcap_bdl_free(struct creative_chip *chip, unsigned int i)
+static int creative_ae9_xcap_bdl_free(struct creative_chip *chip, unsigned int i,
+				       struct snd_pcm_substream *substream)
 {
 	struct ae9_xcap_state *st = &chip->xcap[i];
 
-	if (st->bdl_raw) {
-		if (ae9_bdl_may_free(chip, ae9_xcaps[i].base, st->bdl_dma, "capture BDL free"))
-			dma_free_coherent(chip->dev, st->bdl_size, st->bdl_raw, st->bdl_dma);
-		st->bdl_raw = NULL;
-		st->bdl = NULL;
-	}
+	return ae9_pcm_release_bdl(chip, substream, ae9_xcaps[i].base,
+				   &st->bdl_raw, &st->bdl, st->bdl_dma, st->bdl_size);
 }
 
 static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
@@ -3419,7 +3515,11 @@ static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 	struct ae9_xcap_state *st = &chip->xcap[i];
 	int ret;
 
-	creative_ae9_xcap_bdl_free(chip, i);
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	ret = creative_ae9_xcap_bdl_free(chip, i, substream);
+	if (ret)
+		return ret;
 	ret = snd_pcm_lib_malloc_pages(substream, params_buffer_bytes(hw_params));
 	if (ret < 0)
 		return ret;
@@ -3446,7 +3546,7 @@ static int creative_ae9_xcap_hw_free(struct snd_pcm_substream *substream)
 		cancel_delayed_work_sync(&chip->xcap[i].sense_work);
 	}
 	ae9_xcap_verb(chip, x, x->nid, 0x706, 0, NULL);	/* off the stream */
-	creative_ae9_xcap_bdl_free(chip, i);
+	creative_ae9_xcap_bdl_free(chip, i, substream);
 	return snd_pcm_lib_free_pages(substream);
 }
 
@@ -3714,7 +3814,7 @@ void creative_ae9_xcap_irq(struct creative_chip *chip, unsigned int i)
 
 static void creative_ae9_xcap_pcm_free(struct snd_pcm *pcm)
 {
-	creative_ae9_xcap_bdl_free(pcm->private_data, pcm->device - 1);
+	creative_ae9_xcap_bdl_free(pcm->private_data, pcm->device - 1, NULL);
 }
 
 /* PCM device i+1 for ae9_xcaps[i] */
@@ -4013,24 +4113,13 @@ static void creative_ae9_pcm_free(struct snd_pcm *pcm)
 {
 	struct creative_chip *chip = pcm->private_data;
 
-	if (chip->playback_bdl_raw) {
-		if (ae9_bdl_may_free(chip, chip->playback_stream_base, chip->playback_bdl_dma,
-				     "playback at card free"))
-			dma_free_coherent(chip->dev, chip->playback_bdl_size,
-					  chip->playback_bdl_raw,
-					  chip->playback_bdl_dma);
-		chip->playback_bdl_raw = NULL;
-		chip->playback_bdl = NULL;
-	}
-	if (chip->opt_bdl_raw) {
-		if (ae9_bdl_may_free(chip, CREATIVE_OPT_STREAM_BASE, chip->opt_bdl_dma,
-				     "optical out at card free"))
-			dma_free_coherent(chip->dev, chip->opt_bdl_size,
-					  chip->opt_bdl_raw, chip->opt_bdl_dma);
-		chip->opt_bdl_raw = NULL;
-		chip->opt_bdl = NULL;
-	}
-	creative_ae9_cap_bdl_free(chip);
+	ae9_pcm_release_bdl(chip, NULL, chip->playback_stream_base,
+				  &chip->playback_bdl_raw, &chip->playback_bdl,
+				  chip->playback_bdl_dma, chip->playback_bdl_size);
+	ae9_pcm_release_bdl(chip, NULL, CREATIVE_OPT_STREAM_BASE,
+				  &chip->opt_bdl_raw, &chip->opt_bdl,
+				  chip->opt_bdl_dma, chip->opt_bdl_size);
+	creative_ae9_cap_bdl_free(chip, NULL);
 	chip->pcm = NULL;
 }
 
