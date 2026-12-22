@@ -2536,8 +2536,11 @@ static void zxr_shutdown(struct creative_chip *chip, const char *why)
 		creative_ae9_corb_free(chip);
 	err = creative_zxr_hold_reset(chip);
 	pci_clear_master(chip->pci);
-	if (err)
+	if (err) {
+		if (!pci_dev_is_disconnected(chip->pci))
+			creative_ae9_dma_fault(chip);
 		dev_warn(chip->dev, "ZxR: controller reset timed out (%d)\n", err);
+	}
 	dev_info(chip->dev, "ZxR: %s, bus mastering disabled\n", why);
 	mutex_unlock(&chip->zxr_mutex);
 	if (chip->zxr_dbpro_work.func)

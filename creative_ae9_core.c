@@ -7254,6 +7254,10 @@ static int creative_ae9_suspend(struct device *dev)
 	ae9_cancel_timed_works(chip);
 	if (ae9_is_zxr(chip)) {
 		zxr_shutdown(chip, "suspend");
+		if (!chip->zxr_in_reset && !pci_dev_is_disconnected(chip->pci)) {
+			snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
+			return -EIO;
+		}
 		return 0;
 	}
 	creative_ae9_streams_down(chip);
@@ -7270,6 +7274,7 @@ static int creative_ae9_suspend(struct device *dev)
 		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
 		return -EIO;
 	}
+	WRITE_ONCE(chip->suspend_dma_stopped, true);
 	/* GPIO back to its cold power-on value (speakers mode leaves 0x103,
 	 * headphones 0x003); in case the card keeps it through the sleep */
 	creative_ae9_log_state(chip, "at suspend");
@@ -7290,6 +7295,7 @@ static void creative_ae9_resume_work(struct work_struct *work)
 	unsigned long flags;
 	int ret = -EIO;
 
+	WRITE_ONCE(chip->suspend_dma_stopped, false);
 	if (ae9_is_zxr(chip)) {
 		ret = zxr_bringup(chip);
 		if (ret)

@@ -107,7 +107,7 @@ static int ae7_pcm_ready(struct creative_chip *chip)
  */
 static int ae7_pcm_fence(struct creative_chip *chip, const char *why)
 {
-	if (pci_dev_is_disconnected(chip->pci) ||
+	if (pci_dev_is_disconnected(chip->pci) || READ_ONCE(chip->suspend_dma_stopped) ||
 	    ae9_sd_wait_stopped(chip, chip->playback_stream_base, why))
 		return 0;
 	creative_ae9_dma_fault(chip);

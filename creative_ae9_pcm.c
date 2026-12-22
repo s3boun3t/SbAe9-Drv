@@ -268,7 +268,8 @@ static bool ae9_bdl_may_free(struct creative_chip *chip, unsigned int base,
 	u32 want = lower_32_bits(bdl) & ~0x7fU;
 	u32 want_al = lower_32_bits(ALIGN(bdl, 128)) & ~0x7fU;
 
-	if (pci_dev_is_disconnected(chip->pci))
+	if (pci_dev_is_disconnected(chip->pci) ||
+	    READ_ONCE(chip->suspend_dma_stopped))
 		return true;
 	if (chip->pci->current_state != PCI_D0)
 		goto unsafe;
@@ -2337,6 +2338,8 @@ static int creative_ae9_pcm_hw_params(struct snd_pcm_substream *substream,
 	size_t alloc_size;
 	int ret;
 
+	if (!ae9_is_zxr(chip))
+		cancel_delayed_work_sync(&chip->spk_follow_work);
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
 	ret = ae9_pcm_release_bdl(chip, substream, chip->playback_stream_base,
@@ -2404,6 +2407,7 @@ static int creative_ae9_pcm_hw_free(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	/* pcm_windows: Windows' stop block (unbind node 0x02 etc.) when the
 	 * stream is released, not at every trigger stop (an xrun stop +
 	 * re-prepare would otherwise leave node 0x02 unbound) */
@@ -2503,6 +2507,7 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 	int n;
 	int err;
 
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	/* the card stopped answering, or the driver is going away (reboot,
 	 * unload: the player's restart after the DSD abort mustn't start
 	 * DSD again beside the shutdown) */
@@ -2599,9 +2604,9 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 		 * opened 2 and 6 channels back and forth at login and every
 		 * open re-sent the whole effects block (Kaiba: 12 flips in
 		 * 19 s, note 60) */
-		chip->spk_follow_ch = runtime->channels;
-		mod_delayed_work(chip->wq, &chip->spk_follow_work, msecs_to_jiffies(1500));
 	}
+	chip->spk_follow_ch = runtime->channels;
+	mod_delayed_work(chip->wq, &chip->spk_follow_work, msecs_to_jiffies(1500));
 	chip->pb_format = format;
 	ae9_spdif_out_apply(chip);	/* after the start block: mirror */
 	return 0;

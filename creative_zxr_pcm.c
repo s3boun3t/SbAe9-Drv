@@ -536,6 +536,8 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int bytes = params_buffer_bytes(params);
 	int err;
 
+	if (path == ZXR_PCM_PLAYBACK)
+		cancel_delayed_work_sync(&chip->spk_follow_work);
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
 	err = zxr_card_ready(chip);
@@ -630,6 +632,8 @@ static int zxr_pcm_hw_free(struct snd_pcm_substream *substream)
 	dma_addr_t bdl_dma;
 	int err = 0;
 
+	if (path == ZXR_PCM_PLAYBACK)
+		cancel_delayed_work_sync(&chip->spk_follow_work);
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
 	if (zxr_pcm_bdl(chip, path, &bdl_dma)) {
@@ -691,6 +695,8 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	__le32 *bdl;
 	int entries, err;
 
+	if (path == ZXR_PCM_PLAYBACK)
+		cancel_delayed_work_sync(&chip->spk_follow_work);
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
 	err = zxr_card_ready(chip);
