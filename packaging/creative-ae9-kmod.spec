@@ -8,14 +8,15 @@
 %global debug_package %{nil}
 %global kmod_name creative-ae9
 %global srcname SbAe9-Drv
+%global drvversion 0.15.0-zxr2
 
 Name:           %{kmod_name}-kmod
-Version:        0.15.0
+Version:        0.15.0~zxr2
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
 URL:            https://github.com/3xHelix/%{srcname}
-Source0:        %{url}/archive/v%{version}/%{srcname}-%{version}.tar.gz
+Source0:        %{srcname}-%{drvversion}.tar.gz
 
 BuildRequires:  gcc
 BuildRequires:  make
@@ -42,7 +43,7 @@ This package contains the kmod module (snd-hda-codec-creative-ae9).
 kmodtool --target %{_target_cpu} --kmodname %{kmod_name} %{?buildforkernels:--%{buildforkernels}} %{?kernels:--for-kernels "%{?kernels}"} 2>/dev/null
 %setup -q -c
 for kernel_version in %{?kernel_versions}; do
-	cp -a %{srcname}-%{version} _kmod_build_${kernel_version%%___*}
+	cp -a %{srcname}-%{drvversion} _kmod_build_${kernel_version%%___*}
 done
 
 %build

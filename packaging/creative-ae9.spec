@@ -4,14 +4,15 @@
 # boot (instead of snd_hda_intel), PipeWire profiles, the firmware helper and
 # the dump script. Pulls in the akmod.
 %global srcname SbAe9-Drv
+%global drvversion 0.15.0-zxr2
 
 Name:           creative-ae9
-Version:        0.15.0
+Version:        0.15.0~zxr2
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later
 URL:            https://github.com/3xHelix/%{srcname}
-Source0:        %{url}/archive/v%{version}/%{srcname}-%{version}.tar.gz
+Source0:        %{srcname}-%{drvversion}.tar.gz
 BuildArch:      noarch
 
 BuildRequires:  systemd-rpm-macros
@@ -45,7 +46,7 @@ Everything around the AE-9 kernel module except the module itself:
 The firmware itself is Creative's and not included.
 
 %prep
-%setup -q -n %{srcname}-%{version}
+%setup -q -n %{srcname}-%{drvversion}
 
 %build
 

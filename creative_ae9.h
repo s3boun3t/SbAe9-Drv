@@ -62,7 +62,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.15.0-zxr"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.0-zxr2"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, AE-5 and ZxR, experimental) HDA controller"
 
 #define ZXR_CAPTURE_TAG 2

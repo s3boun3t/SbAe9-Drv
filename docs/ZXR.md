@@ -10,6 +10,14 @@ options.
 
 ## Source build and boot
 
+The review candidate uses module version `0.15.0-zxr2`. RPM specs expect
+the local archive `SbAe9-Drv-0.15.0-zxr2.tar.gz` with that directory
+prefix, generated from the exact integration commit. Its RPM version
+`0.15.0~zxr2` and Debian version `0.15.0~zxr2` sort before the upstream
+release; the DKMS module version follows the C definition. RPM builds
+need verification on the target distributions. The temporary boot addon
+is the procedure for qualification.
+
 Use the source DKMS installer or a DKMS package built from this branch.
 For the default Linux firmware path, the ZxR uses `ctefx.bin` from the
 distribution's `linux-firmware` package.

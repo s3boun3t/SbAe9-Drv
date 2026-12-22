@@ -6,6 +6,7 @@
 # instead; this conflicts with them. Plain paths, no distro-specific macros,
 # so the same .noarch.rpm installs everywhere.
 %global srcname SbAe9-Drv
+%global drvversion 0.15.0-zxr2
 %global modname snd-hda-codec-creative-ae9
 # WirePlumber 0.4 reads Lua (main.lua.d), 0.5 only the .conf and warns
 # "Old configuration file detected" for a .lua there: the .lua only where
@@ -18,12 +19,12 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.15.0
+Version:        0.15.0~zxr2
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
 URL:            https://github.com/3xHelix/%{srcname}
-Source0:        %{url}/archive/v%{version}/%{srcname}-%{version}.tar.gz
+Source0:        %{srcname}-%{drvversion}.tar.gz
 BuildArch:      noarch
 
 Requires:       dkms
@@ -40,7 +41,8 @@ Out-of-tree Linux driver for the Creative Sound Blaster AE-9: playback up to
 recording, optical in and out, What U Hear and the ACM head unit. Both card
 versions (IDT and ASMedia bridge). Sound Blaster AE-7 support
 (experimental, opt-in: ae9-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
-support (experimental, opt-in: ae9-ae5-enable).
+support (experimental, opt-in: ae9-ae5-enable). Experimental Sound Blaster ZxR
+support with explicit PCI slot selection.
 
 DKMS builds the module for every installed kernel that has its headers
 (openSUSE: kernel-default-devel; RHEL family: kernel-devel). Also installs
@@ -50,15 +52,15 @@ ae9-ae7-enable and ae9-ae5-enable. The DSP firmware is Creative's and not includ
 ae9-get-firmware with Creative's AE-9 installer afterwards.
 
 %prep
-%setup -q -n %{srcname}-%{version}
+%setup -q -n %{srcname}-%{drvversion}
 
 %build
 
 %install
-d=%{buildroot}/usr/src/%{modname}-%{version}
+d=%{buildroot}/usr/src/%{modname}-%{drvversion}
 install -d $d
 install -m 644 Makefile *.c *.h $d/
-sed 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{version}"/' dkms.conf > $d/dkms.conf
+sed 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{drvversion}"/' dkms.conf > $d/dkms.conf
 install -D -m 644 config/00-ae9-override.rules %{buildroot}/usr/lib/udev/rules.d/00-ae9-override.rules
 install -D -m 644 config/89-ae9-pipewire.rules %{buildroot}/usr/lib/udev/rules.d/89-ae9-pipewire.rules
 install -D -m 644 config/ae9-override.conf %{buildroot}/usr/lib/modprobe.d/ae9-override.conf
@@ -105,11 +107,11 @@ for f in ae9-options.conf 60-ae9-headroom.conf 61-ae9-names.conf ae9-optical-in.
 done
 
 %post
-dkms add -m %{modname} -v %{version} >/dev/null 2>&1 || :
+dkms add -m %{modname} -v %{drvversion} >/dev/null 2>&1 || :
 for k in /lib/modules/*; do
 	k=${k##*/}
 	[ -e /lib/modules/$k/build ] || continue
-	dkms install -m %{modname} -v %{version} -k "$k" || echo "creative-ae9-dkms: DKMS build for $k failed (see above)" >&2
+	dkms install -m %{modname} -v %{drvversion} -k "$k" || echo "creative-ae9-dkms: DKMS build for $k failed (see above)" >&2
 done
 udevadm control --reload >/dev/null 2>&1 || :
 if ! ae9-get-firmware --check >/dev/null 2>&1; then
@@ -121,7 +123,7 @@ fi
 
 %preun
 # this version leaves DKMS on removal and on upgrade (the new one adds itself)
-dkms remove -m %{modname} -v %{version} --all >/dev/null 2>&1 || :
+dkms remove -m %{modname} -v %{drvversion} --all >/dev/null 2>&1 || :
 # removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
 # behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
 # visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
@@ -140,7 +142,7 @@ udevadm control --reload >/dev/null 2>&1 || :
 %files
 %license COPYING
 %doc README.md CHANGELOG.md docs
-/usr/src/%{modname}-%{version}/
+/usr/src/%{modname}-%{drvversion}/
 /usr/lib/udev/rules.d/00-ae9-override.rules
 /usr/lib/udev/rules.d/89-ae9-pipewire.rules
 /usr/lib/udev/rules.d/89-ae7-pipewire.rules
