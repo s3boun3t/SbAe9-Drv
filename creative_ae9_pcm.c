@@ -452,7 +452,7 @@ void creative_ae9_dma_fault(struct creative_chip *chip)
 	if (!chip->dma_fault) {
 		WRITE_ONCE(chip->dma_fault, true);
 		WRITE_ONCE(chip->card_hung, true);
-		if (!chip->unloading)
+		if (!chip->dma_recovery_closed)
 			schedule_work(&chip->dead_work);
 	}
 	spin_unlock_irqrestore(&chip->lock, flags);
@@ -606,17 +606,18 @@ void creative_ae9_dead_work(struct work_struct *w)
 	unsigned int i, dir, n = 0;
 
 	if (READ_ONCE(chip->dma_fault)) {
-		u16 command;
-
-		pci_clear_master(chip->pci);
-		if (!pci_dev_is_disconnected(chip->pci) &&
-		    (pci_read_config_word(chip->pci, PCI_COMMAND, &command) ||
-		     command == U16_MAX || (command & PCI_COMMAND_MASTER)))
-			dev_err(chip->dev, "DMA fault: PCI master disable unconfirmed\n");
+		creative_ae9_dma_contain(chip);
+		/* During detach, only hardware containment may run. The card
+		 * and its substreams may already be going away.
+		 */
+		if (READ_ONCE(chip->unloading))
+			return;
 		creative_ae9_dma_quiesce(chip);
 		creative_ae9_dead_notify(chip);
 		creative_ae9_health_notify(chip);
 	}
+	if (READ_ONCE(chip->unloading))
+		return;
 	for (i = 0; i < chip->npcms; i++) {
 		struct snd_pcm *pcm = chip->pcms[i];
 
