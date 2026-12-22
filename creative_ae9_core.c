@@ -7927,7 +7927,7 @@ static struct pci_driver creative_ae9_driver = {
 	.remove		= creative_ae9_remove,
 	.shutdown	= creative_ae9_shutdown,
 	.driver.pm	= pm_sleep_ptr(&creative_ae9_pm),
-	.driver.dev_groups = ae9_dma_groups,
+	.dev_groups	= ae9_dma_groups,
 };
 
 static int __init creative_ae9_init(void)
