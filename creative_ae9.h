@@ -266,7 +266,7 @@ struct ae9_cap_pos {
 			 * AE9_CAP_NEXT_FIRST after the reset: the first
 			 * period's end */
 	u32	blank;	/* the mic only (input stream 0, ae9_cap_blank()):
-			 * frames of this start cleared so far |
+			 * frames of this start cleared across laps |
 			 * AE9_CAP_BLANK_ON while some are left; 0 = done
 			 * (the trigger start sets it, the pointer clears) */
 };
@@ -274,6 +274,13 @@ struct ae9_cap_pos {
 #define AE9_CAP_IOC_FLOOR	BIT(30)
 #define AE9_CAP_NEXT_FIRST	(~0U)
 #define AE9_CAP_BLANK_ON	BIT(31)
+
+struct ae9_retained_dma {
+	struct snd_dma_buffer audio;
+	void *bdl;
+	dma_addr_t addr;
+	size_t size;
+};
 
 struct creative_chip {
 	struct pci_dev		*pci;
@@ -288,10 +295,13 @@ struct creative_chip {
 	bool			dma_dumped;	/* stream DMA dumped at the first command timeout */
 	bool			card_hung;	/* on the bus, but the codecs stopped
 						 * answering commands (corb.c) */
+	bool			rings_stopped;	/* both command engines confirmed stopped */
+	bool			dma_fault;	/* unconfirmed DMA stop, latched until detach */
 	unsigned int		corb_to_run;	/* verb timeouts in a row */
 	bool			unloading;	/* remove/probe failure/power-off: no
 						 * dead_work or dead notice any more
 						 * (the PCMs and card go away) */
+	struct ae9_retained_dma retained[30]; /* indexed by SD */
 	atomic_t		bdl_leaks;	/* BDLs kept: their stream didn't stop */
 	bool			asmedia;	/* behind an ASMedia ASM1083/1085 bridge */
 	u8			br_discards;	/* bridge log lines that found its discard timer
@@ -900,6 +910,8 @@ static inline bool ae9_is_zxr(const struct creative_chip *chip)
  */
 void creative_ae9_dead_notify(struct creative_chip *chip);
 void creative_ae9_dma_dump(struct creative_chip *chip, const char *why);
+void creative_ae9_release_retained_dma(struct creative_chip *chip);
+void creative_ae9_dma_fault(struct creative_chip *chip);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);
 void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
@@ -915,7 +927,8 @@ void creative_ae9_r51_reset(struct creative_chip *chip);
  * a setting that never reaches it. */
 static inline bool creative_ae9_dead(const struct creative_chip *chip)
 {
-	return chip->card_gone || chip->card_hung;
+	return READ_ONCE(chip->card_gone) || READ_ONCE(chip->card_hung) ||
+	       READ_ONCE(chip->dma_fault);
 }
 
 static inline bool creative_ae9_gone(struct creative_chip *chip, const char *where)
@@ -954,6 +967,7 @@ static inline size_t ae9_dma_size(struct creative_chip *chip, size_t n)
 /* creative_ae9_corb.c */
 int creative_ae9_corb_init(struct creative_chip *chip);
 void creative_ae9_corb_free(struct creative_chip *chip);
+void creative_ae9_corb_release(struct creative_chip *chip);
 int  creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb);
 int creative_ae9_corb_send_verb_sync(struct creative_chip *chip,
 				     u32 verb, u32 *resp);

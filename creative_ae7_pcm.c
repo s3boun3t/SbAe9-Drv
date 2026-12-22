@@ -107,17 +107,10 @@ static int ae7_pcm_ready(struct creative_chip *chip)
  */
 static int ae7_pcm_fence(struct creative_chip *chip, const char *why)
 {
-	unsigned long flags;
-
-	if (chip->card_gone || ae9_sd_wait_stopped(chip, chip->playback_stream_base, why))
+	if (pci_dev_is_disconnected(chip->pci) ||
+	    ae9_sd_wait_stopped(chip, chip->playback_stream_base, why))
 		return 0;
-	spin_lock_irqsave(&chip->lock, flags);
-	WRITE_ONCE(chip->card_hung, true);
-	spin_unlock_irqrestore(&chip->lock, flags);
-	pci_clear_master(chip->pci);
-	creative_ae9_dead_notify(chip);
-	ae7_err(chip, "playback DMA didn't stop (%s): bus mastering off; reload the driver\n",
-		why);
+	creative_ae9_dma_fault(chip);
 	return -EIO;
 }
 
@@ -195,7 +188,8 @@ static int creative_ae7_pcm_close(struct snd_pcm_substream *substream)
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 
 	chip->substream = NULL;
-	chip->playback_substream = NULL;
+	WRITE_ONCE(chip->playback_substream, NULL);
+	cancel_delayed_work_sync(&chip->spk_follow_work);
 	return 0;
 }
 
@@ -241,14 +235,9 @@ static int creative_ae7_pcm_hw_free(struct snd_pcm_substream *substream)
 	if (!err && !ae7_pcm_ready(chip))
 		creative_ae7_play_stop(chip);
 	chip->pcm_start_sent = 0;
-	if (chip->playback_bdl_raw) {
-		if (!err && ae9_bdl_may_free(chip, chip->playback_stream_base, chip->playback_bdl_dma,
-					     "AE-7 playback hw_free"))
-			dma_free_coherent(chip->dev, chip->playback_bdl_size,
-					  chip->playback_bdl_raw, chip->playback_bdl_dma);
-		chip->playback_bdl_raw = NULL;
-		chip->playback_bdl = NULL;
-	}
+	ae9_pcm_release_bdl(chip, substream, chip->playback_stream_base,
+			   &chip->playback_bdl_raw, &chip->playback_bdl,
+			   chip->playback_bdl_dma, chip->playback_bdl_size);
 	snd_pcm_lib_free_pages(substream);
 	return err;
 }

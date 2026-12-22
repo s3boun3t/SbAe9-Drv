@@ -6159,6 +6159,8 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 	bool do_reset = bus_reset != 0;
 	int ret, fret;
 
+	if (READ_ONCE(chip->dma_fault))
+		return -EIO;
 	if (ae9_has_op(chip, bringup_check)) {
 		ret = chip->board->ops->bringup_check(chip, &do_reset);
 		if (ret < 0)
@@ -6199,6 +6201,8 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 		int waited;
 
 		ae9_bus_reset_quiesce(chip);
+		if (READ_ONCE(chip->dma_fault))
+			return -EIO;
 		pci_save_state(pdev);
 		/*
 		 * The PCI core's own bus resets (pci_bus_lock()) hold the config
@@ -6487,6 +6491,41 @@ static int creative_ae9_hw_bringup_retry(struct creative_chip *chip, const char 
 		dev_err(chip->dev, "%s: codec 1 (DSP) never answered in %u attempts: power off at the PSU for ~20 s\n",
 			what, tries);
 	return ret;
+}
+
+/*
+ * Final cleanup after PCM and command users have been drained. Disable bus
+ * mastering even if MMIO is inaccessible. Free retained allocations only
+ * after a confirmed controller reset or PCI disconnection.
+ */
+static void ae9_dma_detach(struct creative_chip *chip)
+{
+	u32 ctl;
+	unsigned int i;
+	bool safe = pci_dev_is_disconnected(chip->pci);
+
+	pci_clear_master(chip->pci);
+	if (!safe && chip->pci->current_state == PCI_D0) {
+		ctl = readl(chip->hda_regs + AZX_REG_GCTL);
+		if (ctl != U32_MAX) {
+			writel(ctl & ~AZX_GCTL_RESET, chip->hda_regs + AZX_REG_GCTL);
+			for (i = 0; i < 100; i++) {
+				ctl = readl(chip->hda_regs + AZX_REG_GCTL);
+				if (ctl != U32_MAX && !(ctl & AZX_GCTL_RESET)) {
+					safe = true;
+					break;
+				}
+				udelay(10);
+			}
+		}
+	}
+	if (safe) {
+		creative_ae9_release_retained_dma(chip);
+	} else if (READ_ONCE(chip->dma_fault)) {
+		dev_err(chip->dev, "DMA quiescence unconfirmed at detach; retaining allocations\n");
+	}
+	if (safe || chip->rings_stopped)
+		creative_ae9_corb_release(chip);
 }
 
 static void creative_ae9_destroy_wq(void *wq)
@@ -6834,6 +6873,7 @@ err_hw:
 		zxr_dma_detach(chip);
 	creative_ae9_stop_works(chip);	/* anything win_shutdown queued */
 	chip->suspended = true;		/* IRQ handler: hands off */
+	ae9_dma_detach(chip);
 	return ret;
 }
 
@@ -6988,7 +7028,7 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
 	 * it, with streams running (uv60: 5 open for AudioMon's meters), the
 	 * next load found the DSP busy for good, until a power-off.
 	 */
-	if (chip->card_hung && !chip->card_gone && chip->corb_buf) {
+	if (chip->card_hung && !chip->dma_fault && !chip->card_gone && chip->corb_buf) {
 		u32 id = 0;
 
 		chip->card_hung = false;
@@ -7048,8 +7088,12 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
  */
 static void creative_ae9_set_unloading(struct creative_chip *chip)
 {
+	unsigned long flags;
+
 	mutex_lock(&chip->corb_mutex);
-	chip->unloading = true;
+	spin_lock_irqsave(&chip->lock, flags);
+	WRITE_ONCE(chip->unloading, true);
+	spin_unlock_irqrestore(&chip->lock, flags);
 	mutex_unlock(&chip->corb_mutex);
 }
 
@@ -7167,7 +7211,9 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	creative_ae9_stop_works(chip);
 	creative_ae9_corb_free(chip);
 	chip->suspended = true;		/* IRQ handler: hands off */
-	pci_clear_master(pdev);
+	if (chip->irq_on)
+		synchronize_irq(pdev->irq);
+	ae9_dma_detach(chip);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7207,7 +7253,14 @@ static int creative_ae9_suspend(struct device *dev)
 	chip->dsp_active = false;
 	AE9_CALL(chip, quiesce, chip);
 	ae9_irq_hands_off(chip);
+	creative_ae9_sd_stop_running(chip, "suspend");
 	creative_ae9_corb_free(chip);
+	if (READ_ONCE(chip->dma_fault)) {
+		cancel_work_sync(&chip->dead_work);
+		pci_clear_master(chip->pci);
+		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
+		return -EIO;
+	}
 	/* GPIO back to its cold power-on value (speakers mode leaves 0x103,
 	 * headphones 0x003); in case the card keeps it through the sleep */
 	creative_ae9_log_state(chip, "at suspend");
@@ -7337,6 +7390,11 @@ static int creative_ae9_resume(struct device *dev)
 {
 	struct creative_chip *chip = dev_get_drvdata(dev);
 
+	if (chip && READ_ONCE(chip->dma_fault)) {
+		pci_clear_master(chip->pci);
+		snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
+		return -EIO;
+	}
 	if (chip)
 		queue_work(chip->wq, &chip->resume_work);
 	return 0;
