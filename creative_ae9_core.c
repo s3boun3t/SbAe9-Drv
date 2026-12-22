@@ -6564,6 +6564,8 @@ static void creative_ae9_destroy_wq(void *wq)
 	destroy_workqueue(wq);
 }
 
+static int zxr_add_applied_gain(struct creative_chip *chip);
+
 static int creative_ae9_probe(struct pci_dev *pdev,
 			      const struct pci_device_id *ent)
 {
@@ -6842,6 +6844,9 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		if (ret < 0)
 			goto err_card;
 		ae9_health_controls_add(chip);
+		ret = zxr_add_applied_gain(chip);
+		if (ret < 0)
+			goto err_card;
 	}
 	ret = snd_card_register(chip->card);
 	if (ret < 0) {

@@ -1544,7 +1544,11 @@ static int zxr_direct_output_put(struct snd_kcontrol *kc,
 	if (chip->zxr_output != ZXR_DIRECT)
 		goto out;
 	was_hp = chip->zxr_direct_hp;
-	if (chip->zxr_output_valid && hp == was_hp)
+	if (!chip->zxr_output_valid) {
+		err = -EIO; /* reselect Output Select to rebuild the whole route */
+		goto out;
+	}
+	if (hp == was_hp)
 		goto out;
 
 	zxr_output_valid(chip, false);
@@ -1887,6 +1891,7 @@ recover_low:
 	/* An unverified pin enable may have taken effect. Mute again first. */
 	recovery = zxr_set_output_pin(chip, ZXR_ACM_HP_PIN, 0);
 	recovery = recovery ?: zxr_set_headphone_gain(chip, false);
+	recovery = recovery ?: zxr_set_volume(chip, chip->zxr_volume);
 	recovery = recovery ?: zxr_enable_acm_hp_pins(chip, direct);
 	if (recovery) {
 		chip->zxr_hp_gain_valid = false;
@@ -1937,6 +1942,11 @@ static const struct snd_kcontrol_new zxr_gain_applied = {
 	.info = zxr_gain_applied_info,
 	.get = zxr_gain_applied_get,
 };
+
+static int zxr_add_applied_gain(struct creative_chip *chip)
+{
+	return snd_ctl_add(chip->card, snd_ctl_new1(&zxr_gain_applied, chip));
+}
 
 static int zxr_mic_boost_info(struct snd_kcontrol *kc,
 			      struct snd_ctl_elem_info *info)
@@ -2210,10 +2220,8 @@ static int zxr_add_controls(struct creative_chip *chip)
 
 	gain = snd_ctl_new1(&zxr_headphone_gain, chip);
 	err = snd_ctl_add(chip->card, gain);
-	if (!err) {
+	if (!err)
 		chip->zxr_hp_gain_ctl = gain;
-		err = snd_ctl_add(chip->card, snd_ctl_new1(&zxr_gain_applied, chip));
-	}
 	return err;
 }
 

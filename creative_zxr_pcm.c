@@ -667,6 +667,12 @@ static int zxr_pcm_hw_free(struct snd_pcm_substream *substream)
 	return err;
 }
 
+static bool zxr_playback_mode_matches(struct creative_chip *chip,
+				       unsigned int device)
+{
+	return (device == ZXR_DIRECT_PCM) == (chip->zxr_output == ZXR_DIRECT);
+}
+
 static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
@@ -704,8 +710,7 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 		 * Leave the inactive endpoint unbound (pb_format remains 0).
 		 * START requires a new prepare in the matching output mode.
 		 */
-		if ((substream->pcm->device == ZXR_DIRECT_PCM) !=
-		    (chip->zxr_output == ZXR_DIRECT))
+		if (!zxr_playback_mode_matches(chip, substream->pcm->device))
 			goto out;
 		if (!chip->zxr_output_valid) {
 			err = -EIO;
@@ -833,8 +838,7 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 			if (READ_ONCE(*configured) &&
 			    (path != ZXR_PCM_PLAYBACK ||
 			     (chip->zxr_output_valid &&
-			      ((substream->pcm->device == ZXR_DIRECT_PCM) ==
-			       (chip->zxr_output == ZXR_DIRECT)))) &&
+			      zxr_playback_mode_matches(chip, substream->pcm->device))) &&
 			    (path != ZXR_PCM_MIC || chip->zxr_infx_valid)) {
 				if (path == ZXR_PCM_MIC) {
 					ae9_cap_pos_reset(&chip->cap_pos);
