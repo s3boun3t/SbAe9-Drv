@@ -118,18 +118,6 @@ enum zxr_pcm_path {
 	ZXR_PCM_COUNT,
 };
 
-struct zxr_retained_dma {
-	struct snd_dma_buffer audio;
-	void *bdl;
-	dma_addr_t addr;
-	size_t size;
-};
-
-struct zxr_firmware_dma {
-	void *buf, *bdl;
-	dma_addr_t buf_dma, bdl_dma;
-};
-
 enum zxr_infx_control {
 	ZXR_INFX_MASTER,
 	ZXR_INFX_NR,
@@ -282,6 +270,12 @@ struct ae9_retained_dma {
 	size_t size;
 };
 
+struct ae9_retained_transfer {
+	void *buf, *bdl;
+	dma_addr_t buf_dma, bdl_dma;
+	size_t buf_size, bdl_size;
+};
+
 struct creative_chip {
 	struct pci_dev		*pci;
 	struct device		*dev;
@@ -301,6 +295,7 @@ struct creative_chip {
 	bool			unloading;	/* remove/probe failure/power-off: no
 						 * dead_work or dead notice any more
 						 * (the PCMs and card go away) */
+	struct ae9_retained_transfer retained_transfer[30];
 	struct ae9_retained_dma retained[30]; /* indexed by SD */
 	atomic_t		bdl_leaks;	/* BDLs kept: their stream didn't stop */
 	bool			asmedia;	/* behind an ASMedia ASM1083/1085 bridge */
@@ -790,8 +785,6 @@ struct creative_chip {
 	bool			zxr_capture_dirty, zxr_boost_dirty;
 	struct mutex		zxr_mutex;
 	spinlock_t		zxr_start_lock; /* PCM START versus route changes */
-	struct zxr_retained_dma	zxr_retained[ZXR_PCM_COUNT];
-	struct zxr_firmware_dma	zxr_retained_firmware;
 	bool			zxr_in_reset; /* confirmed GCTL reset; under zxr_mutex */
 	bool			zxr_codec_valid;
 	bool			zxr_streams_touched;
@@ -885,8 +878,6 @@ int creative_zxr_load_firmware(struct creative_chip *chip);
 bool creative_zxr_winfw_abi(const struct creative_chip *chip);
 int creative_zxr_pcm_init(struct creative_chip *chip);
 int creative_zxr_hold_reset(struct creative_chip *chip);
-void creative_zxr_release_dma(struct creative_chip *chip);
-void creative_zxr_release_firmware_dma(struct creative_chip *chip);
 int creative_zxr_wake_dbpro_node(struct creative_chip *chip, u8 nid,
 				ktime_t deadline, bool *stayed_asleep);
 int creative_zxr_dbpro_ready(struct creative_chip *chip);
@@ -916,6 +907,7 @@ static inline bool ae9_is_zxr(const struct creative_chip *chip)
  */
 void creative_ae9_dead_notify(struct creative_chip *chip);
 void creative_ae9_dma_dump(struct creative_chip *chip, const char *why);
+void creative_ae9_release_transfers(struct creative_chip *chip);
 void creative_ae9_release_retained_dma(struct creative_chip *chip);
 void creative_ae9_dma_fault(struct creative_chip *chip);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);

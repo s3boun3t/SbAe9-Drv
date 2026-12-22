@@ -6517,10 +6517,14 @@ static int creative_ae9_hw_bringup_retry(struct creative_chip *chip, const char 
 static void ae9_dma_detach(struct creative_chip *chip)
 {
 	u32 ctl;
+	u16 command;
+	bool master_off;
 	unsigned int i;
 	bool safe = pci_dev_is_disconnected(chip->pci);
 
 	pci_clear_master(chip->pci);
+	master_off = !pci_read_config_word(chip->pci, PCI_COMMAND, &command) &&
+		     command != U16_MAX && !(command & PCI_COMMAND_MASTER);
 	if (!safe && chip->pci->current_state == PCI_D0) {
 		ctl = readl(chip->hda_regs + AZX_REG_GCTL);
 		if (ctl != U32_MAX) {
@@ -6535,6 +6539,17 @@ static void ae9_dma_detach(struct creative_chip *chip)
 			}
 		}
 	}
+	/* A PCIe function reset is a last fence after transaction drain.
+	 * Probe/remove hold the PCI device lock. Avoid a bridge reset on
+	 * a shared bus or attempting config-space recovery on legacy PCI.
+	 */
+	if (!safe && READ_ONCE(chip->dma_fault) && master_off &&
+	    pci_is_pcie(chip->pci) && creative_ae9_alone_on_bus(chip->pci) &&
+	    pci_wait_for_pending_transaction(chip->pci) &&
+	    !pci_reset_function_locked(chip->pci)) {
+		pci_clear_master(chip->pci);
+		safe = true;
+	}
 	if (safe) {
 		creative_ae9_release_retained_dma(chip);
 	} else if (READ_ONCE(chip->dma_fault)) {
@@ -6547,30 +6562,6 @@ static void ae9_dma_detach(struct creative_chip *chip)
 static void creative_ae9_destroy_wq(void *wq)
 {
 	destroy_workqueue(wq);
-}
-
-static void zxr_dma_detach(struct creative_chip *chip)
-{
-	struct pci_dev *pdev = chip->pci;
-	bool retained;
-	unsigned int i;
-
-	mutex_lock(&chip->zxr_mutex);
-	retained = chip->zxr_retained_firmware.buf != NULL;
-	for (i = 0; i < ARRAY_SIZE(chip->zxr_retained); i++)
-		retained |= chip->zxr_retained[i].bdl != NULL ||
-			    chip->zxr_retained[i].audio.area != NULL;
-	if (pci_dev_is_disconnected(pdev)) {
-		creative_zxr_release_dma(chip);
-	} else if (retained) {
-		/* A failed resume may leave the device in D0 with the
-		 * suspended flag set. Retry the reset before unmapping BAR0.
-		 */
-		if (pdev->current_state != PCI_D0 || creative_zxr_hold_reset(chip))
-			dev_err(chip->dev,
-				"ZxR: DMA remains reserved; reset unconfirmed\n");
-	}
-	mutex_unlock(&chip->zxr_mutex);
 }
 
 static int creative_ae9_probe(struct pci_dev *pdev,
@@ -6886,8 +6877,6 @@ err_hw:
 		creative_ae9_win_shutdown(chip, "probe failure");
 	else
 		creative_ae9_corb_free(chip);
-	if (ae9_is_zxr(chip))
-		zxr_dma_detach(chip);
 	creative_ae9_stop_works(chip);	/* anything win_shutdown queued */
 	chip->suspended = true;		/* IRQ handler: hands off */
 	ae9_dma_detach(chip);
@@ -7221,8 +7210,6 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	/* Windows' shutdown */
 	if (!chip->suspended)
 		creative_ae9_win_shutdown(chip, "unload");
-	if (ae9_is_zxr(chip))
-		zxr_dma_detach(chip);
 
 	/* and anything win_shutdown's own effect re-sends queued */
 	creative_ae9_stop_works(chip);

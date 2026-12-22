@@ -208,15 +208,25 @@ int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in,
 {
 	void __iomem *reg = chip->hda_regs + base + AZX_REG_SD_CTL;
 	bool in_ok, out_ok;
-	u32 v_in = 0, v_out = 0;
+	u32 v_in = 0, v_out = 0, ctl;
+
+	ctl = readl(reg);
+	if (ctl == U32_MAX)
+		goto inaccessible;
+	if (ctl & SD_CTL_DMA_START) {
+		writel(ctl & SD_CTL_WMASK & ~SD_CTL_DMA_START, reg);
+		wmb();
+		if (!ae9_sd_wait_stopped(chip, base, why))
+			goto inaccessible;
+	}
 
 	writel(in, reg);
 	wmb();
 	if (in_us)
 		udelay(in_us);
 	in_ok = ae9_sd_srst_wait(reg, true, &v_in);
-	if (!in_ok && v_in == ~0U && creative_ae9_gone(chip, why))
-		return -ENODEV;
+	if (!in_ok && v_in == U32_MAX)
+		goto inaccessible;
 	writel(out, reg);
 	wmb();
 	if (out_us)
@@ -224,12 +234,18 @@ int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in,
 	out_ok = ae9_sd_srst_wait(reg, false, &v_out);
 	if (in_ok && out_ok)
 		return 0;
-	if (!out_ok && v_out == ~0U && creative_ae9_gone(chip, why))
-		return -ENODEV;
+	if (!out_ok && v_out == U32_MAX)
+		goto inaccessible;
 	chip->sd_reset_unconfirmed++;
 	dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x reset not confirmed (%s): SRST %s (ctl 0x%08x); %u so far\n",
 			     base, why, !in_ok ? "never read 1" : "still 1 after the reset's end",
 			     !in_ok ? v_in : v_out, chip->sd_reset_unconfirmed);
+	return -EIO;
+
+inaccessible:
+	if (pci_dev_is_disconnected(chip->pci))
+		return -ENODEV;
+	creative_ae9_dma_fault(chip);
 	return -EIO;
 }
 
@@ -330,6 +346,8 @@ static int ae9_pcm_release_bdl(struct creative_chip *chip,
 void creative_ae9_release_retained_dma(struct creative_chip *chip)
 {
 	unsigned int i;
+
+	creative_ae9_release_transfers(chip);
 
 	for (i = 0; i < ARRAY_SIZE(chip->retained); i++) {
 		struct ae9_retained_dma *held = &chip->retained[i];
@@ -573,7 +591,14 @@ void creative_ae9_dead_work(struct work_struct *w)
 	unsigned int i, dir, n = 0;
 
 	if (READ_ONCE(chip->dma_fault)) {
+		u16 command;
+
 		pci_clear_master(chip->pci);
+		if (!pci_dev_is_disconnected(chip->pci) &&
+		    (pci_read_config_word(chip->pci, PCI_COMMAND, &command) ||
+		     command == U16_MAX || (command & PCI_COMMAND_MASTER)))
+			dev_err(chip->dev, "DMA fault: PCI master disable unconfirmed\n");
+		creative_ae9_dma_quiesce(chip);
 		creative_ae9_dead_notify(chip);
 		creative_ae9_health_notify(chip);
 	}
@@ -3789,10 +3814,8 @@ static int creative_ae9_xcap_hw_params(struct snd_pcm_substream *substream,
 /* Implemented in creative_zxr_pcm.c, included below. */
 static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base);
 static int zxr_card_ready(struct creative_chip *chip);
-static void zxr_retain_audio(struct snd_pcm_substream *substream,
-			     struct zxr_retained_dma *held);
 static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
-				struct zxr_retained_dma *held);
+				struct ae9_retained_dma *held);
 
 void creative_zxr_dbpro_work(struct work_struct *work)
 {
@@ -3876,18 +3899,17 @@ static int zxr_dbpro_set_prepared(struct creative_chip *chip, unsigned int i,
 	return err;
 }
 
-static struct zxr_retained_dma *zxr_dbpro_retained(struct creative_chip *chip,
+static struct ae9_retained_dma *zxr_dbpro_retained(struct creative_chip *chip,
 						   unsigned int i)
 {
-	return &chip->zxr_retained[i == ZXR_XCAP_OPTICAL_IN ?
-				  ZXR_PCM_DBPRO_OPTICAL : ZXR_PCM_DBPRO_RCA];
+	return &chip->retained[(ae9_xcap_desc(chip, i)->base - 0x80) / 0x20];
 }
 
 static int zxr_dbpro_free_dma(struct creative_chip *chip,
 			      struct snd_pcm_substream *substream, unsigned int i)
 {
 	struct ae9_xcap_state *st = &chip->xcap[i];
-	struct zxr_retained_dma *held = zxr_dbpro_retained(chip, i);
+	struct ae9_retained_dma *held = zxr_dbpro_retained(chip, i);
 	int err;
 
 	lockdep_assert_held(&chip->zxr_mutex);
@@ -3896,7 +3918,9 @@ static int zxr_dbpro_free_dma(struct creative_chip *chip,
 	err = zxr_pcm_fence(chip, ae9_xcap_desc(chip, i)->base);
 	if (err == -ETIMEDOUT) {
 		zxr_retain_xcap_bdl(st, held);
-		zxr_retain_audio(substream, held);
+		ae9_retain_audio(substream, held);
+		atomic_inc(&chip->bdl_leaks);
+		creative_ae9_health_notify(chip);
 		dev_err(chip->dev, "ZxR: retaining PCM %u DMA buffers until controller reset\n",
 			substream->pcm->device);
 	} else {

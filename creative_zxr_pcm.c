@@ -428,31 +428,9 @@ static int zxr_pcm_fence(struct creative_chip *chip, unsigned int base)
 	return creative_zxr_hold_reset(chip) ?: -EIO;
 }
 
-/* Transfer the runtime buffer out of ALSA until reset fences DMA. */
-static void zxr_retain_audio(struct snd_pcm_substream *substream,
-			     struct zxr_retained_dma *held)
-{
-	struct snd_dma_buffer *audio = substream->runtime->dma_buffer_p;
-
-	if (audio) {
-		held->audio = *audio;
-		snd_pcm_set_runtime_buffer(substream, NULL);
-		/* Hand ownership, including the allocation charge, out of ALSA. */
-		mutex_lock(&substream->pcm->card->memory_mutex);
-		substream->pcm->card->total_pcm_alloc_bytes -= audio->bytes;
-		mutex_unlock(&substream->pcm->card->memory_mutex);
-		if (audio == &substream->dma_buffer) {
-			audio->area = NULL;
-			audio->bytes = 0;
-		} else {
-			kfree(audio);
-		}
-	}
-}
-
 /* The DBpro slots and What U Hear store their rings in xcap. */
 static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
-				struct zxr_retained_dma *held)
+				struct ae9_retained_dma *held)
 {
 	held->bdl = st->bdl_raw;
 	held->addr = st->bdl_dma;
@@ -467,7 +445,8 @@ static void zxr_retain_xcap_bdl(struct ae9_xcap_state *st,
 static void zxr_retain_dma(struct creative_chip *chip, struct snd_pcm_substream *s,
 			   enum zxr_pcm_path path)
 {
-	struct zxr_retained_dma *held = &chip->zxr_retained[path];
+	unsigned int base = zxr_pcm_base(chip, path);
+	struct ae9_retained_dma *held = &chip->retained[(base - 0x80) / 0x20];
 
 	if (path == ZXR_PCM_OPTICAL) {
 		held->bdl = chip->opt_bdl_raw;
@@ -490,26 +469,11 @@ static void zxr_retain_dma(struct creative_chip *chip, struct snd_pcm_substream 
 	} else {
 		zxr_retain_xcap_bdl(&chip->xcap[AE9_XCAP_WUH], held);
 	}
-	zxr_retain_audio(s, held);
+	ae9_retain_audio(s, held);
+	atomic_inc(&chip->bdl_leaks);
+	creative_ae9_health_notify(chip);
 	dev_err(chip->dev, "ZxR: retaining PCM %u DMA buffers until controller reset\n",
 		s->pcm->device);
-}
-
-void creative_zxr_release_dma(struct creative_chip *chip)
-{
-	unsigned int i;
-
-	lockdep_assert_held(&chip->zxr_mutex);
-	creative_zxr_release_firmware_dma(chip);
-	for (i = 0; i < ARRAY_SIZE(chip->zxr_retained); i++) {
-		struct zxr_retained_dma *held = &chip->zxr_retained[i];
-
-		if (held->audio.area)
-			snd_dma_free_pages(&held->audio);
-		if (held->bdl)
-			dma_free_coherent(chip->dev, held->size, held->bdl, held->addr);
-		memset(held, 0, sizeof(*held));
-	}
 }
 
 static void zxr_pcm_free_bdl(struct creative_chip *chip, enum zxr_pcm_path path)
@@ -581,7 +545,7 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 		err = -EINVAL;
 	if (!err && path == ZXR_PCM_OPTICAL && !zxr_optical_available(chip))
 		err = -ENODEV;
-	if (!err && chip->zxr_retained[path].bdl)
+	if (!err && chip->retained[(base - 0x80) / 0x20].bdl)
 		err = -EBUSY;
 	/* Direct Stereo bypasses the DSP and its 5.1 route, so only a stereo
 	 * stream can run on it. Reject a wider stream before any hardware or

@@ -2228,7 +2228,6 @@ int creative_zxr_hold_reset(struct creative_chip *chip)
 				 !(ctl & AZX_GCTL_RESET), 1000, 20000);
 	chip->zxr_in_reset = !err;
 	if (!err) {
-		creative_zxr_release_dma(chip);
 		creative_ae9_release_retained_dma(chip);
 	}
 	return err;
