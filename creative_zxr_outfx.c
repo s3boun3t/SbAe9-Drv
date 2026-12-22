@@ -398,7 +398,8 @@ static u32 zxr_spk_delay_val(const struct zxr_speaker_state *spk, unsigned int i
  * full-range requests must succeed.
  */
 static int zxr_speaker_tuning(struct creative_chip *chip,
-			      const struct zxr_outfx_state *state)
+			      const struct zxr_outfx_state *state,
+			      unsigned int strict_id)
 {
 	const struct zxr_speaker_state *spk = &state->spk;
 	unsigned int cfg = chip->zxr_speaker_cfg;
@@ -430,7 +431,7 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x29 + i,
 				      fx_f32(spk->polarity[i], 1));
-		if (soft && spk->polarity[i])
+		if (soft && (spk->polarity[i] || strict_id == ZXR_SPK_POLARITY_FIRST + i))
 			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
@@ -457,7 +458,7 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 		 */
 		soft = zxr_effect_scp(chip, 0x96, 0x16,
 				      fx_f32(spk->xover, 1));
-		if (soft && spk->xover != 80)
+		if (soft && (spk->xover != ZXR_SPK_XOVER_DEF || strict_id == ZXR_SPK_XOVER))
 			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
@@ -465,7 +466,7 @@ static int zxr_speaker_tuning(struct creative_chip *chip,
 					     soft);
 		soft = zxr_effect_scp(chip, 0x96, 0x1e,
 				      fx_f32(spk->sub_boost, 1));
-		if (soft && spk->sub_boost)
+		if (soft && (spk->sub_boost || strict_id == ZXR_SPK_SUB_BOOST))
 			return soft;
 		if (soft)
 			dev_warn_ratelimited(chip->dev,
@@ -512,13 +513,13 @@ static int zxr_headphone_tuning(struct creative_chip *chip)
 }
 
 /* A live speaker-tuning change: mute, send the block, unmute. */
-static int zxr_speaker_ctl_apply(struct creative_chip *chip)
+static int zxr_speaker_ctl_apply(struct creative_chip *chip, unsigned int id)
 {
 	int err;
 
 	lockdep_assert_held(&chip->zxr_mutex);
 	err = zxr_speaker_mute(chip, true);
-	err = err ?: zxr_speaker_tuning(chip, &chip->zxr_outfx->settings);
+	err = err ?: zxr_speaker_tuning(chip, &chip->zxr_outfx->settings, id);
 	return err ?: zxr_speaker_mute(chip, false);
 }
 
@@ -635,7 +636,7 @@ static int zxr_outfx_apply(struct creative_chip *chip,
 	 * speaker setting itself changed, not on every EQ or volume step. */
 	if (speakers && (!old || memcmp(&old->spk, &next->spk,
 				       sizeof(next->spk)))) {
-		err = zxr_speaker_tuning(chip, next);
+		err = zxr_speaker_tuning(chip, next, ZXR_OUTFX_CONTROLS);
 		if (err)
 			return err;
 	}
@@ -703,7 +704,7 @@ static int zxr_spk_cfg_apply(struct creative_chip *chip)
 	err = err ?: zxr_enable_speaker_pins(chip);
 	err = err ?: zxr_speaker_config(chip,
 			chip->zxr_outfx->settings.value[ZXR_SBX_MASTER]);
-	err = err ?: zxr_speaker_tuning(chip, &chip->zxr_outfx->settings);
+	err = err ?: zxr_speaker_tuning(chip, &chip->zxr_outfx->settings, ZXR_OUTFX_CONTROLS);
 	return err ?: zxr_speaker_mute(chip, false);
 }
 
@@ -878,7 +879,7 @@ static int zxr_speaker_put_locked(struct creative_chip *chip, unsigned int id,
 	if (!speakers || chip->zxr_output == ZXR_DIRECT)
 		return 1;
 
-	err = zxr_speaker_ctl_apply(chip);
+	err = zxr_speaker_ctl_apply(chip, id);
 	if (!err) {
 		fx->dirty = false;
 		return 1;
@@ -886,7 +887,7 @@ static int zxr_speaker_put_locked(struct creative_chip *chip, unsigned int id,
 
 	*fx = *old;
 	recovery = zxr_speaker_mute(chip, true);
-	recovery = recovery ?: zxr_speaker_tuning(chip, fx);
+	recovery = recovery ?: zxr_speaker_tuning(chip, fx, id);
 	recovery = recovery ?: zxr_speaker_mute(chip, false);
 	if (recovery) {
 		int stop_err, pin_err;

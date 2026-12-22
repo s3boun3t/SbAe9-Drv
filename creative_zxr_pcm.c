@@ -547,13 +547,11 @@ static int zxr_pcm_hw_params(struct snd_pcm_substream *substream,
 		err = -ENODEV;
 	if (!err && chip->retained[(base - 0x80) / 0x20].bdl)
 		err = -EBUSY;
-	/* Direct Stereo bypasses the DSP and its 5.1 route, so only a stereo
-	 * stream can run on it. Reject a wider stream before any hardware or
-	 * DMA state is touched. prepare() repeats the check because Output
-	 * Select can change between hw_params and prepare.
+	/* PCM 0 must remain probeable at 5.1 while Direct is selected.
+	 * The Direct endpoint itself supports only stereo.
 	 */
 	if (!err && path == ZXR_PCM_PLAYBACK &&
-	    chip->zxr_output == ZXR_DIRECT && params_channels(params) != 2)
+	    substream->pcm->device == ZXR_DIRECT_PCM && params_channels(params) != 2)
 		err = -EINVAL;
 
 	err = err ?: zxr_pcm_fence(chip, base);
