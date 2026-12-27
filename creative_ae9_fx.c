@@ -127,11 +127,13 @@ static const char * const sv_mode_names[] = { "Normal", "Loud", "Night" };
  * Config" control. Windows sent 2.0 there in captures 5 and 6 (its speaker
  * setting on 2.1), and 8.0 in Direct Mode; ca0132's table is the same
  * (2.0 -> 1.0, 2.1 -> 2.0, 4.0 -> 5.0, 4.1 -> 6.0, 5.1 -> 8.0; capture
- * 6 sends exactly these). 4.0 and up need 6-channel streams to reach the
- * card's Rear and C/Sub jacks, so they're offered only with surround=1.
+ * 6 sends exactly these). 2.0 is 1.0 with SBX on only: fx_spk_cfg().
+ * 4.0 and up need 6-channel streams to reach the card's Rear and C/Sub
+ * jacks, so they're offered only with surround=1.
  */
 static const char * const spk_names[] = { "2.0", "2.1", "4.0", "4.1", "5.1" };
-static const u8 spk_cfgs[] = { 1, 2, 5, 6, 8 };	/* MASTERCONTROL 0x04 value */
+static const u8 spk_cfgs[] = { 1, 2, 5, 6, 8 };	/* MASTERCONTROL 0x04 value (2.0: SBX on) */
+#define SPK_CFG_STEREO_SBX_OFF	8	/* 2.0 with SBX off (fx_spk_cfg()) */
 /* 4.0 and up only with surround=1 (5.1 in DSP mode, experimental) */
 #define SPK_STEREO	2
 static unsigned int spk_count(void)
@@ -143,6 +145,43 @@ static unsigned int spk_count(void)
 static unsigned int spk_idx(const struct creative_ae9_fx *fx)
 {
 	return fx->spk < spk_count() ? fx->spk : 1;
+}
+
+/*
+ * MASTERCONTROL 0x80/0x04 for the Speaker Config @idx in DSP mode on the
+ * speakers, every board (0.15: the AE-9, AE-7 and AE-5 share it; Direct
+ * Mode's block sends 8.0 and the headphones' 0, each in its own place):
+ * spk_cfgs[], but 2.0 ("Stereo") follows SBX: 1.0 with SBX on, 8.0 with SBX
+ * off; 2.1 / 4.0 / 4.1 / 5.1 keep their codes either way. An SBX switch
+ * sends the whole block again (K_SBX and the head unit's button ->
+ * fx_apply_all()), as Windows' bracket at each SBX change.
+ * - The AE-9 (Windows VM captures, DSP mode on the speakers): capture 2
+ *   (20261103_192357, Stereo) SBX On / Off / On = 1.0 (seq 17294, effects
+ *   on after it) / 8.0 (17542, effects all off) / 1.0 (17790); capture 3
+ *   (194541) 1.0 / 8.0 / 1.0 with the effects on / all off / on (11561,
+ *   11869, 12281); capture 6 (233115) Stereo with SBX off 8.0 (14930),
+ *   2.1 / 4.0 / 4.1 / 5.1 with SBX off 2.0 / 5.0 / 6.0 / 8.0 (15402, 15858,
+ *   16314, 16770), 2.1 with SBX on 2.0 (11342); the 2026-11-07/08
+ *   captures the same pairs. Over the 29 decoded AE-9 captures, the blocks
+ *   shaped as Stereo's (X-Bass 96/19 + 96/17 after 80/04: a config without
+ *   a sub) carry 1.0 48 times, each with SBX on, and 8.0 with every effect
+ *   off or in Direct Mode; 4.0's (also no sub) keeps 5.0 with SBX off.
+ *   Until 0.15 the AE-9 sent a fixed 1.0.
+ * - The AE-7: W2's SBX-on brackets with Stereo 1.0 (seq 8009, 13189, 14625,
+ *   16747, 17891, 19257, 30179), every SBX-off one 8.0 (21615); 2.1 / 4.0 /
+ *   4.1 with SBX off 2.0 / 5.0 / 6.0 (22173, 22713, 23253); W5, W6 the same.
+ * - The AE-5: cruise A (SBX on) Stereo 1.0, 5.1 8.0; the own card's Windows
+ *   run (Stereo throughout) 8.0 in every SBX-off bracket, 1.0 at SBX on.
+ * Windows' SBC start-up "SBX flash" (Stereo 8.0 / 1.0 / 8.0, also sent in
+ * Direct Mode, where ours keeps 8.0: SBX is locked there) pairs the same
+ * way. SBX on with every effect unticked is in no capture: 1.0 here (the
+ * switch decides, not the effects).
+ */
+static u8 fx_spk_cfg(const struct creative_chip *chip, unsigned int idx)
+{
+	if (idx == 0 && !chip->fx.sbx)
+		return SPK_CFG_STEREO_SBX_OFF;
+	return spk_cfgs[idx];
 }
 
 /*
@@ -498,10 +537,11 @@ static void fx_send_redirect(struct creative_chip *chip, bool log)
 	__fx_send(chip, FX_MID_OUT, 0x1e, fx_f32(fx->sub_gain, 1), log, true);
 }
 
-/* the board is an AE-7 (its speaker setup differs in the details below) */
+/* the board is an AE-7 or an AE-5 (its speaker setup differs in the details
+ * below; the AE-5's Windows capture: the same 100 us on the CA0132's DACs) */
 static bool fx_ae7(const struct creative_chip *chip)
 {
-	return chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7;
+	return ae9_k2m_board(chip);
 }
 
 /* One speaker's calibration: level 0x21+i (dB), delay 0x31+i (seconds). */
@@ -745,6 +785,20 @@ static bool fx_hp_virt(struct creative_chip *chip)
 }
 
 /*
+ * X-Bass (0x96/0x18) held off: the AE-5's speakers in DSP mode with a
+ * Speaker Config that has a sub. Windows' AE-5 sent 0 in every 5.1 block
+ * with SBX Bass on (cruise A 00:55:42, 00:57:42.764, 01:18:40.03,
+ * 01:19:54.78; Stereo's block 1.0): the sub carries the bass. The switch
+ * keeps its state (2.0 / 4.0 and the headphones play it). Never on the
+ * AE-9 or the AE-7 (their captures don't show it).
+ */
+static bool fx_bass_held(struct creative_chip *chip)
+{
+	return ae9_is_ae5(chip) && !chip->fx.direct && !fx_hp_virt(chip) &&
+	       spk_has_sub(&chip->fx);
+}
+
+/*
  * The closing unmute of a mute ... unmute bracket, as Windows does it
  * (CtxHda FUN_000196d0, note 64c): unmute, read the mute back, and while
  * it still reads muted (or the read fails) unmute again after 10 ms, at
@@ -853,7 +907,7 @@ static void fx_apply_all_locked(struct creative_chip *chip)
 	for (i = 0; i < ARRAY_SIZE(fx->spk_dist); i++)
 		fx_send(chip, FX_MID_OUT, 0x31 + i, spk_delay_val(chip, i), false);
 	fx_send(chip, FX_MID_MASTER, 0x04,
-		fx_f32(fx->direct ? 8 : spk_cfgs[spk_idx(fx)], 1), true);
+		fx_f32(fx->direct ? 8 : fx_spk_cfg(chip, spk_idx(fx)), 1), true);
 	fx_send(chip, FX_MID_OUT, 0x19, fx_f32(fx->level[FX_BASS], 100), false);
 	fx_send(chip, FX_MID_OUT, 0x17, fx_f32(80, 1), false);
 	fx_send(chip, FX_MID_OUT, 0x18, 0, false);
@@ -874,9 +928,10 @@ static void fx_apply_all_locked(struct creative_chip *chip)
 effects:
 	for (i = 0; i < FX_COUNT; i++)
 		fx_send(chip, FX_MID_OUT, fx_req_on[i],
-			fx_f32(fx_eff(fx) && fx->on[i], 1), false);
+			fx_f32(fx_eff(fx) && fx->on[i] && !(i == FX_BASS && fx_bass_held(chip)), 1),
+			false);
 	for (i = 0; fx_eff(fx) && i < FX_COUNT; i++) {
-		if (!fx->on[i])
+		if (!fx->on[i] || (i == FX_BASS && fx_bass_held(chip)))
 			continue;
 		if (i == FX_SMARTVOL)
 			fx_send(chip, FX_MID_OUT, 0x06, fx_f32(fx->sv_mode, 1), false);
@@ -949,9 +1004,11 @@ static void fx_live_effect(struct creative_chip *chip, unsigned int i)
 {
 	struct creative_ae9_fx *fx = &chip->fx;
 
+	bool on = fx->on[i] && !(i == FX_BASS && fx_bass_held(chip));
+
 	fx_live_begin(chip);
-	fx_send(chip, FX_MID_OUT, fx_req_on[i], fx_f32(fx->on[i], 1), true);
-	if (fx->on[i]) {
+	fx_send(chip, FX_MID_OUT, fx_req_on[i], fx_f32(on, 1), true);
+	if (on) {
 		if (i == FX_SMARTVOL)
 			fx_send(chip, FX_MID_OUT, 0x06, fx_f32(fx->sv_mode, 1), true);
 		fx_send(chip, FX_MID_OUT, fx_req_lvl[i],
@@ -1305,6 +1362,11 @@ static void fx_notify_others(struct creative_chip *chip, struct snd_kcontrol *se
 				       &chip->fx.kc[i]->id);
 }
 
+/*
+ * An item past an enumerated control's list is refused (-EINVAL), as every
+ * other enumerated put in the driver does; it used to read as "no change"
+ * (0). Integers are clamped, switches taken as on/off.
+ */
 static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
@@ -1422,7 +1484,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			fx_live_one(chip, fx_req_lvl[i], fx_f32(v, 100));
 		return 1;
 	case K_SVMODE:
-		if (e >= ARRAY_SIZE(sv_mode_names) || e == fx->sv_mode)
+		if (e >= ARRAY_SIZE(sv_mode_names))
+			return -EINVAL;
+		if (e == fx->sv_mode)
 			return 0;
 		fx->sv_mode = e;
 		if (fx_live(chip) && fx->on[FX_SMARTVOL])
@@ -1451,7 +1515,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		return 1;
 	case K_PRESET:
 		if (e >= ARRAY_SIZE(eq_preset_names))
-			return 0;
+			return -EINVAL;
 		fx->eq_preset = e;
 		lower = eq_presets[e][0] < fx->eq[0];
 		memcpy(fx->eq, eq_presets[e], sizeof(fx->eq));
@@ -1460,7 +1524,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		fx_notify_others(chip, kc);
 		return 1;
 	case K_SPK:
-		if (e >= spk_count() || e == fx->spk)
+		if (e >= spk_count())
+			return -EINVAL;
+		if (e == fx->spk)
 			return 0;
 		fx->spk = e;
 		if (!fx->direct && !chip->dsp_switch_pending)
@@ -1525,7 +1591,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			WRITE_ONCE(fx->spk_stale, true);
 		return 1;
 	case K_HPPROF:
-		if (e >= ARRAY_SIZE(hp_profiles) || e == fx->hp_profile)
+		if (e >= ARRAY_SIZE(hp_profiles))
+			return -EINVAL;
+		if (e == fx->hp_profile)
 			return 0;
 		fx->hp_profile = e;
 		{
@@ -1568,6 +1636,28 @@ void creative_ae9_fx_spk_follow_work(struct work_struct *w)
 {
 	struct creative_chip *chip = container_of(to_delayed_work(w),
 						  struct creative_chip, spk_follow_work);
+	struct snd_pcm_substream *ss = READ_ONCE(chip->playback_substream);
+	unsigned int channels = READ_ONCE(chip->spk_follow_ch);
+	bool running;
+
+	if (READ_ONCE(chip->unloading))
+		return;
+
+	/* only a stream that's still there and running */
+	if (!ss)
+		return;
+	snd_pcm_stream_lock_irq(ss);
+	running = ss->runtime && snd_pcm_running(ss) &&
+		  ss->runtime->channels == channels;
+	snd_pcm_stream_unlock_irq(ss);
+	if (running)
+		creative_ae9_fx_spk_follow(chip, channels);
+}
+
+void creative_zxr_spk_follow_work(struct work_struct *w)
+{
+	struct creative_chip *chip = container_of(to_delayed_work(w),
+						  struct creative_chip, spk_follow_work);
 	struct snd_pcm_substream *ss;
 	unsigned int channels;
 	bool running;
@@ -1575,7 +1665,7 @@ void creative_ae9_fx_spk_follow_work(struct work_struct *w)
 	if (READ_ONCE(chip->unloading))
 		return;
 
-	/* All playback close callbacks drain this work before runtime free. */
+	/* The ZxR playback close callback drains this work before runtime free. */
 	ss = READ_ONCE(chip->playback_substream);
 	if (!ss)
 		return;
@@ -1585,7 +1675,7 @@ void creative_ae9_fx_spk_follow_work(struct work_struct *w)
 		  ss->runtime->channels == channels;
 	snd_pcm_stream_unlock_irq(ss);
 	if (running)
-		creative_ae9_fx_spk_follow(chip, channels);
+		creative_zxr_spk_follow(chip, channels);
 }
 
 void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channels)
@@ -1593,10 +1683,6 @@ void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channel
 	struct creative_ae9_fx *fx = &chip->fx;
 	unsigned int want = fx->spk, i;
 
-	if (ae9_is_zxr(chip)) {
-		creative_zxr_spk_follow(chip, channels);
-		return;
-	}
 
 	/* in headphone mode too: the value is stored (the DSP downmixes 5.1
 	 * itself there) and sent at the switch back to speakers */

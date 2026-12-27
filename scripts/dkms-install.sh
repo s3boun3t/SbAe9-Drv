@@ -67,11 +67,13 @@ fi
 # The command-line tools the packages put in /usr/bin (SbAe9-SBC looks for
 # ae9-hp-profile on the PATH); a source install puts them in /usr/local/bin.
 TOOLS=(ae9-get-firmware.sh ae9-full-dump.sh ae9-dsp-snapshot.sh ae9-read-stress.sh
-       ae9-optical-passthrough ae9-hp-profile ae9-reload.sh ae9-ae7-enable)
+       ae9-optical-passthrough ae9-hp-profile ae9-reload.sh ae9-ae7-enable ae9-ae5-enable)
 BIN=/usr/local/bin
 # the Sound Blaster AE-7's opt-in pair (experimental), where ae9-ae7-enable
 # in /usr/local/bin finds it (the packages: /usr/share/creative-ae9/ae7)
 AE7SHARE=/usr/local/share/creative-ae9/ae7
+# and the AE-5's (experimental, 0.15), for ae9-ae5-enable
+AE5SHARE=/usr/local/share/creative-ae9/ae5
 # the firmware extractors, where ae9-get-firmware in /usr/local/bin finds them
 EXTRACTORS=(extract_firmware.py extract_overlay.py extract_hpeq.py)
 SHARE=/usr/local/share/creative-ae9
@@ -81,13 +83,16 @@ tools_install() {
 	for t in "${EXTRACTORS[@]}"; do install -Dm644 "$SRC/$t" "$SHARE/$t"; done
 	install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$AE7SHARE/00-ae7-override.rules"
 	install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$AE7SHARE/ae7-override.conf"
+	install -Dm644 "$SRC/config/ae5/00-ae5-override.rules" "$AE5SHARE/00-ae5-override.rules"
+	install -Dm644 "$SRC/config/ae5/ae5-override.conf" "$AE5SHARE/ae5-override.conf"
 }
 tools_remove() {
 	local t
 	for t in "${TOOLS[@]}"; do rm -f "$BIN/${t%.sh}"; done
 	for t in "${EXTRACTORS[@]}"; do rm -f "$SHARE/$t"; done
 	rm -f /usr/local/share/creative-ae9/ae7/00-ae7-override.rules /usr/local/share/creative-ae9/ae7/ae7-override.conf
-	rmdir /usr/local/share/creative-ae9/ae7 /usr/local/share/creative-ae9 2>/dev/null || true
+	rm -f /usr/local/share/creative-ae9/ae5/00-ae5-override.rules /usr/local/share/creative-ae9/ae5/ae5-override.conf
+	rmdir /usr/local/share/creative-ae9/ae7 /usr/local/share/creative-ae9/ae5 /usr/local/share/creative-ae9 2>/dev/null || true
 }
 
 # Early load at boot (systemd-modules-load), as every package does from
@@ -135,6 +140,11 @@ if [ "${1:-}" = "--remove" ]; then
 		bash "$SRC/scripts/ae9-ae7-enable" --disable ||
 			echo "warning: ae9-ae7-enable --disable failed: the AE-7's files in /etc are left as they are (the card stays without a driver); see docs/AE7.md" >&2
 	fi
+	# the AE-5 opt-in on: turn it off (the in-tree driver runs the AE-5 again)
+	if [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; then
+		bash "$SRC/scripts/ae9-ae5-enable" --disable ||
+			echo "warning: ae9-ae5-enable --disable failed: remove /etc/modprobe.d/ae5-override.conf and /etc/udev/rules.d/00-ae5-override.rules by hand" >&2
+	fi
 	tools_remove
 	early_remove
 	echo "removed from DKMS (and its tools from $BIN); build and copy the module by hand again if you still want it"
@@ -154,7 +164,7 @@ DEST=/usr/src/$NAME-$VER
 mkdir -p "$DEST"
 # Experimental AE-7 and ZxR sources are included in every build.
 cp "$SRC"/Makefile "$SRC"/creative_ae[79]*.c "$SRC"/creative_ae[79]*.h \
-	"$SRC"/creative_zxr*.c "$SRC"/creative_board_id.c "$SRC"/ca0132_regs.h "$DEST"/
+	"$SRC"/creative_zxr*.c "$SRC"/ca0132_regs.h "$DEST"/
 sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$VER\"/" "$SRC/dkms.conf" > "$DEST/dkms.conf"
 dkms add -m "$NAME" -v "$VER"
 
@@ -193,7 +203,7 @@ if ! modinfo -k "$(uname -r)" -n "$NAME" >/dev/null 2>&1; then
 	echo "note: not installed for the running kernel $(uname -r) (no headers?); built for: ${kernels[*]}" >&2
 fi
 tools_install
-echo "tools: $(printf '%s ' "${TOOLS[@]%.sh}")in $BIN (AE-7 opt-in files: $AE7SHARE)"
+echo "tools: $(printf '%s ' "${TOOLS[@]%.sh}")in $BIN (opt-in files: AE-7 $AE7SHARE, AE-5 $AE5SHARE)"
 early_install
 echo "done: $NAME $VER is in DKMS, built for $built kernel(s);"
 echo "new kernels get it built automatically. Reboot to load it."

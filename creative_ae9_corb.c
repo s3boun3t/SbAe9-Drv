@@ -17,7 +17,15 @@
 /* CORB / RIRB initialization					  */
 /* ae9_mmio_capture.txt:180-330					  */
 /* ------------------------------------------------------------------ */
-#define CORBCTL_RUN	0x03	/* run + memory-error irq */
+/*
+ * CORBCTL: CORBRUN (bit 1) only. Windows also sets bit 0, CMEIE (the CORB
+ * memory-error interrupt), but nothing here reads or clears CORBSTS, and
+ * the interrupt handler only acknowledges the RIRB: a CORB memory error
+ * would keep the card's INTx line (level, no MSI) asserted with every
+ * call answered IRQ_HANDLED, a CPU stuck in the handler. The in-tree HDA
+ * driver never enables CMEIE either (snd_hdac_bus_init_cmd_io()).
+ */
+#define CORBCTL_RUN	0x02
 
 /*
  * ring_order: 0 = our long-standing order: the run bits are set
@@ -38,23 +46,14 @@ MODULE_PARM_DESC(ring_order, "Command-ring start order: -1 = auto (Windows' orde
 static void rirb_ring_clear(struct creative_chip *chip);
 static void rirb_ring_seeded(struct creative_chip *chip);
 
-/*
- * A command-ring step not seen done in its 1 ms of polls (review s3boun3t
- * 2026-12-01, #2): counted (ring_unconfirmed, debugfs state) and logged
- * with what the register read. The caller goes on, as the in-tree driver
- * does after the same waits ("CORB reset timeout#1/#2"): a card that is
- * only slow must still load, and the commands after it tell (8 timeouts in
- * a row stop the card, ae9_corb_hung_check()); the logs will say whether
- * to stop there instead. An all-ones read on a card that is off the bus:
- * true (nothing more to write).
- */
+/* Count and log a command-ring step that was not confirmed. */
 static bool ae9_ring_unconfirmed(struct creative_chip *chip, const char *where,
 				 const char *step, u32 val, bool ones)
 {
 	if (ones && creative_ae9_gone(chip, where))
 		return true;
 	chip->ring_unconfirmed++;
-	dev_warn_ratelimited(chip->dev, "%s: %s not seen done after 1 ms (0x%x); going on (%u unconfirmed so far)\n",
+	dev_warn_ratelimited(chip->dev, "%s: %s not seen done after 1 ms (0x%x); %u unconfirmed so far\n",
 			     where, step, val, chip->ring_unconfirmed);
 	return false;
 }
@@ -96,20 +95,22 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	u32 rirb_addr_low, rirb_addr_high;
 	u32 ctl;
 
+	if (READ_ONCE(chip->dma_fault))
+		return -EIO;
 	/* a new ring: whatever the router chip had selected is unknown now */
 	creative_ae9_r51_reset(chip);
 
 	/* Reuse the rings parked by corb_free() (suspend/resume) */
-	if (!chip->corb_buf && chip->corb_keep) {
-		chip->corb_buf = chip->corb_keep;
-		chip->corb_dma = chip->corb_keep_dma;
-		chip->rirb_buf = chip->rirb_keep;
-		chip->rirb_dma = chip->rirb_keep_dma;
+	if (!chip->corb_buf && chip->dma_owner->rings.buf) {
+		chip->corb_buf = chip->dma_owner->rings.buf;
+		chip->corb_dma = chip->dma_owner->rings.buf_dma;
+		chip->rirb_buf = chip->dma_owner->rings.bdl;
+		chip->rirb_dma = chip->dma_owner->rings.bdl_dma;
 	}
 
 	/* Allocate DMA-coherent buffer for CORB (256 * 4 = 1 KB) */
 	if (!chip->corb_buf) {
-		chip->corb_buf = dmam_alloc_coherent(chip->dev,
+		chip->corb_buf = dma_alloc_coherent(chip->dev,
 				ae9_dma_size(chip, CREATIVE_CORB_SIZE), &chip->corb_dma, GFP_KERNEL);
 		if (!chip->corb_buf) {
 			dev_err(chip->dev, "Failed to allocate CORB DMA buffer\n");
@@ -120,15 +121,13 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	/* Allocate DMA-coherent buffer for RIRB (256 * 8 = 2 KB), or reuse
 	 * the one an earlier init allocated (resume, ring restarts). */
 	if (!chip->rirb_buf) {
-		chip->rirb_buf = dmam_alloc_coherent(chip->dev,
+		chip->rirb_buf = dma_alloc_coherent(chip->dev,
 				ae9_dma_size(chip, CREATIVE_RIRB_SIZE), &chip->rirb_dma, GFP_KERNEL);
 		if (!chip->rirb_buf) {
 			dev_err(chip->dev, "Failed to allocate RIRB DMA buffer\n");
 			return -ENOMEM;
 		}
 	}
-
-	memset(chip->corb_buf, 0, CREATIVE_CORB_SIZE);
 
 	chip->corb_wp = 0;
 
@@ -139,7 +138,8 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	 *
 	 * Register values in the working Windows state (standard HDA layout):
 	 *   CORBCTL (0x4c) = 0x03        bit 1 CORBRUN + bit 0 CMEIE (memory
-	 *                                error interrupt enable)
+	 *                                error interrupt enable); we leave
+	 *                                CMEIE off (CORBCTL_RUN, above)
 	 *   RINTCNT (0x5a) = 0xc0        raise a response interrupt every 192
 	 *                                responses
 	 *   RIRBCTL (0x5c) = 0x07        bit 0 RINTCTL (response interrupt),
@@ -177,13 +177,17 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0x00);
 	creative_hda_writeb(chip, AZX_REG_RIRBCTL, 0x00);
 
+	if (!ae9_ring_wait_stopped(chip)) {
+		creative_ae9_dma_fault(chip);
+		return -EIO;
+	}
+	chip->rings_stopped = false;
+	memset(chip->corb_buf, 0, CREATIVE_CORB_SIZE);
 	if (order) {
-		/* wait (up to 1 ms) for both DMA engines to report stopped */
-		ae9_ring_wait_stopped(chip);
 		rirb_ring_clear(chip);
 	} else {
 		rirb_ring_clear(chip);	/* the DMA runs again just below */
-		/* Step 3: CORBCTL = 0x03 and RIRBCTL = 0x07 BEFORE base
+		/* Step 3: CORBRUN and RIRBCTL = 0x07 BEFORE base
 		 * addresses, as the first two writes of the capture (which
 		 * then resets the controller; see ring_order). */
 		creative_hda_writeb(chip, AZX_REG_CORBCTL, CORBCTL_RUN);
@@ -239,12 +243,12 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	creative_hda_writeb(chip, AZX_REG_RIRBCTL, 0x07);
 	wmb();
 
-	/* Step 7: CORBCTL = 0x01 (memory-error interrupt only, CORB DMA not
-	 * running yet). The base-address write leaves CORBCTL at 0x00 (fresh
-	 * capture readback); the first corb_send_verb sets 0x03, which starts
-	 * the CORB DMA (CORBRUN).
+	/* Step 7: CORBCTL = 0x00, CORB DMA not running yet (Windows writes
+	 * 0x01 here: CMEIE, which we leave off, see CORBCTL_RUN). The
+	 * base-address write leaves CORBCTL at 0x00 (fresh capture readback);
+	 * the first corb_send_verb sets CORBRUN, which starts the CORB DMA.
 	 */
-	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0x01);
+	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0x00);
 	wmb();
 
 	/* rings running: unsolicited responses have somewhere to go again.
@@ -295,7 +299,7 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	udelay(10);
 
 	ctl = creative_hda_readb(chip, AZX_REG_CORBCTL);
-	dev_info(chip->dev, "CORBCTL=0x%02x (expected 0x%02x)%s\n", ctl, 0x01,
+	dev_info(chip->dev, "CORBCTL=0x%02x (expected 0x%02x)%s\n", ctl, 0x00,
 		 order ? " (ring_order=1: addresses and sizes set while stopped)" : "");
 	ctl = creative_hda_readb(chip, AZX_REG_RINTCNT);
 	dev_info(chip->dev, "RINTCNT=0x%02x (expected 0xc0)\n", ctl);
@@ -321,10 +325,27 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 	/* not under a verb that is being sent or waited for: it reads the
 	 * ring through corb_buf and rirb_buf, cleared below */
 	mutex_lock(&chip->corb_mutex);
+	if (!chip->corb_buf && !chip->rirb_buf)
+		goto out;
+	if (pci_dev_is_disconnected(chip->pci)) {
+		chip->rings_stopped = true;
+		goto park;
+	}
+	if (chip->pci->current_state != PCI_D0) {
+		chip->rings_stopped = false;
+		creative_ae9_dma_fault(chip);
+		goto park;
+	}
 	/* Disable CORB DMA */
 	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0);
 	/* Disable RIRB DMA */
 	creative_hda_writeb(chip, AZX_REG_RIRBCTL, 0);
+	if (chip->corb_buf || chip->rirb_buf) {
+		chip->rings_stopped = pci_dev_is_disconnected(chip->pci) ||
+				      ae9_ring_wait_stopped(chip);
+		if (!chip->rings_stopped)
+			creative_ae9_dma_fault(chip);
+	}
 	/* no RIRB for unsolicited responses (the DSP's SCP reply
 	 * announcements) to land in: switch them off until the rings
 	 * start again, so they can't jam the immediate interface */
@@ -334,20 +355,31 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 		chip->unsol_parked = true;
 	}
 
-	/* park the (device-managed) buffers for the next corb_init; with
+park:
+	/* park the buffers for the next corb_init; with
 	 * corb_buf NULL every verb path falls back to immediate commands */
 	if (chip->corb_buf) {
-		chip->corb_keep = chip->corb_buf;
-		chip->corb_keep_dma = chip->corb_dma;
-		chip->rirb_keep = chip->rirb_buf;
-		chip->rirb_keep_dma = chip->rirb_dma;
+		chip->dma_owner->rings.buf = chip->corb_buf;
+		chip->dma_owner->rings.buf_dma = chip->corb_dma;
+		chip->dma_owner->rings.buf_size = ae9_dma_size(chip, CREATIVE_CORB_SIZE);
+		chip->dma_owner->rings.bdl = chip->rirb_buf;
+		chip->dma_owner->rings.bdl_dma = chip->rirb_dma;
+		chip->dma_owner->rings.bdl_size = ae9_dma_size(chip, CREATIVE_RIRB_SIZE);
 	}
 	chip->corb_buf = NULL;
 	chip->corb_dma = 0;
 	chip->rirb_buf = NULL;
 	chip->rirb_dma = 0;
+	out:
 	mutex_unlock(&chip->corb_mutex);
 }
+
+/* Called after all DMA has been fenced and command users drained. */
+void creative_ae9_corb_release(struct creative_chip *chip)
+{
+	creative_ae9_release_transfer(chip->dev, &chip->dma_owner->rings);
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Send a verb via CORB						  */
@@ -393,9 +425,9 @@ int creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb)
 	writew(next_wp, chip->hda_regs + AZX_REG_CORBWP);
 	wmb();
 
-	/* CORBCTL = 0x03 (CORBRUN + memory-error interrupt) after every
-	 * CORBWP advance, as the Windows capture does. Only the first one
-	 * changes anything (it starts the CORB DMA); later ones are no-ops.
+	/* CORBRUN after every CORBWP advance, as the Windows capture does
+	 * (with CMEIE: 0x03; see CORBCTL_RUN). Only the first one changes
+	 * anything (it starts the CORB DMA); later ones are no-ops.
 	 */
 	writeb(CORBCTL_RUN, chip->hda_regs + AZX_REG_CORBCTL);
 	wmb();
@@ -962,28 +994,43 @@ static int ae9_corb_ring_reset(struct creative_chip *chip)
 	u8 ctl = 0;
 	int t;
 
-	writeb(0x00, r + AZX_REG_CORBCTL);	/* stop */
-	for (t = 0; t < 100 && ((ctl = readb(r + AZX_REG_CORBCTL)) & 0x02); t++)
+	writeb(0x00, r + AZX_REG_CORBCTL);
+	for (t = 0; t < 100; t++) {
+		ctl = readb(r + AZX_REG_CORBCTL);
+		if (ctl != U8_MAX && !(ctl & AZX_CORBCTL_RUN))
+			break;
 		udelay(10);
-	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset", "CORB DMA stop", ctl,
-					     ctl == 0xff))
-		return -ENODEV;
-	writew(0x8000, r + AZX_REG_CORBRP);	/* RP reset */
-	for (t = 0; t < 100 && !((rp = readw(r + AZX_REG_CORBRP)) & 0x8000); t++)
+	}
+	if (t == 100)
+		goto failed;
+	writew(0x8000, r + AZX_REG_CORBRP);
+	for (t = 0; t < 100; t++) {
+		rp = readw(r + AZX_REG_CORBRP);
+		if (rp != U16_MAX && (rp & 0x8000))
+			break;
 		udelay(10);
-	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset", "CORB read pointer reset",
-					     rp, false))
-		return -ENODEV;
+	}
+	if (t == 100)
+		goto failed;
 	writew(0x0000, r + AZX_REG_CORBRP);
-	for (t = 0; t < 100 && ((rp = readw(r + AZX_REG_CORBRP)) & 0x8000); t++)
+	for (t = 0; t < 100; t++) {
+		rp = readw(r + AZX_REG_CORBRP);
+		if (rp != U16_MAX && !(rp & 0x8000))
+			break;
 		udelay(10);
-	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset",
-					     "CORB read pointer out of reset", rp, rp == 0xffff))
-		return -ENODEV;
-	writew(0x0000, r + AZX_REG_CORBWP);	/* WP = 0 */
+	}
+	if (t == 100)
+		goto failed;
+	writew(0x0000, r + AZX_REG_CORBWP);
 	chip->corb_wp = 0;
-	writeb(CORBCTL_RUN, r + AZX_REG_CORBCTL);	/* run + error irq */
+	writeb(CORBCTL_RUN, r + AZX_REG_CORBCTL);
 	return 0;
+
+failed:
+	ae9_ring_unconfirmed(chip, "command ring reset", "CORB stop or pointer reset",
+			     ((u32)ctl << 16) | rp, false);
+	creative_ae9_dma_fault(chip);
+	return -EIO;
 }
 
 static int ae9_corb_send_one(struct creative_chip *chip, u32 verb, u32 *resp,
@@ -1002,7 +1049,7 @@ static int ae9_corb_send_one(struct creative_chip *chip, u32 verb, u32 *resp,
 	if (chip->card_gone || chip->card_hung)
 		return -ENODEV;
 	mutex_lock(&chip->corb_mutex);
-	if (!chip->corb_buf || !chip->rirb_buf) {	/* rings parked (suspend) */
+	if (creative_ae9_dead(chip) || !chip->corb_buf || !chip->rirb_buf) {
 		mutex_unlock(&chip->corb_mutex);
 		return -ENODEV;
 	}
@@ -1237,7 +1284,15 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 		/* A single ordinary command after ring recovery, outside the
 		 * mutex. Its timeout counts toward the normal hang threshold.
 		 */
-		ae9_corb_send_one(chip, probe, NULL, NULL);
+		u32 vendor = 0;
+		int probe_err;
+
+		probe_err = ae9_corb_send_one(chip, probe, &vendor, NULL);
+		if (!probe_err && vendor != 0x11020011) {
+			dev_err(chip->dev, "ZxR: unexpected primary codec %#x after DBpro loss\n",
+				vendor);
+			creative_ae9_dma_fault(chip);
+		}
 	}
 	return err;
 }

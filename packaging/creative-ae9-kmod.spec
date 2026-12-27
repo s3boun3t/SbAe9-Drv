@@ -8,14 +8,15 @@
 %global debug_package %{nil}
 %global kmod_name creative-ae9
 %global srcname SbAe9-Drv
+%global drvversion 0.15.0-zxr5
 
 Name:           %{kmod_name}-kmod
-Version:        0.14.1
+Version:        0.15.0~zxr5
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
 URL:            https://github.com/3xHelix/%{srcname}
-Source0:        %{url}/archive/v%{version}/%{srcname}-%{version}.tar.gz
+Source0:        %{srcname}-%{drvversion}.tar.gz
 
 BuildRequires:  gcc
 BuildRequires:  make
@@ -32,7 +33,8 @@ the DSP, recording, optical in/out, What U Hear, and the head unit's display,
 knob and buttons. Works behind both bridges the card ships with (IDT and
 ASMedia).
 Sound Blaster AE-7 support (experimental, opt-in: ae9-ae7-enable in the
-creative-ae9 package).
+creative-ae9 package) and Sound BlasterX AE-5 / AE-5 Plus support
+(experimental, opt-in: ae9-ae5-enable in the creative-ae9 package).
 
 This package contains the kmod module (snd-hda-codec-creative-ae9).
 
@@ -41,7 +43,7 @@ This package contains the kmod module (snd-hda-codec-creative-ae9).
 kmodtool --target %{_target_cpu} --kmodname %{kmod_name} %{?buildforkernels:--%{buildforkernels}} %{?kernels:--for-kernels "%{?kernels}"} 2>/dev/null
 %setup -q -c
 for kernel_version in %{?kernel_versions}; do
-	cp -a %{srcname}-%{version} _kmod_build_${kernel_version%%___*}
+	cp -a %{srcname}-%{drvversion} _kmod_build_${kernel_version%%___*}
 done
 
 %build
@@ -57,6 +59,17 @@ done
 %{?akmod_install}
 
 %changelog
+* Tue Dec 22 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.0-1
+- Driver 0.15.0: Sound BlasterX AE-5 / AE-5 Plus support (experimental,
+  opt-in: ae9-ae5-enable); AE-7 Mic Monitor and Line Out Virtualization;
+  no DMA descriptor across 4 KiB; no clicks in 96/192 kHz recordings; mic
+  recordings start clean; debugfs router dump (see CHANGELOG)
+
+* Mon Dec 21 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.2-1
+- Driver 0.14.2: AE-7 native DSD64 in Direct Mode, opt-in (ae7_dsd=1);
+  command-ring memory-error interrupt off; DAC filter and DSD mute under one
+  lock; recordings refused during shutdown; small fixes (see CHANGELOG)
+
 * Wed Dec 09 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.1-1
 - Driver 0.14.1: AE-9 RCA out no longer stays muted after an output switch;
   Direct Mode off at 192/384 kHz stays direct until the next stream; sturdier

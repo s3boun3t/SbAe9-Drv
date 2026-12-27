@@ -24,7 +24,7 @@
 #include <sound/core.h>
 #include <sound/memalloc.h>
 #include <sound/hda_register.h>
-#include "creative_ae9_board.h"	/* the board layer: the AE-9, the AE-7 */
+#include "creative_ae9_board.h"	/* the board layer */
 
 /*
  * MMIO trace hook (module param mmio_log, needs verb_log): every
@@ -62,8 +62,8 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.14.1-zxr"
-#define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, experimental) HDA controller"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.0-zxr5"
+#define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, AE-5 and ZxR, experimental) HDA controller"
 
 #define ZXR_CAPTURE_TAG 2
 #define ZXR_WUH_ADC 0x0a
@@ -116,18 +116,6 @@ enum zxr_pcm_path {
 	ZXR_PCM_DBPRO_OPTICAL,
 	ZXR_PCM_DBPRO_RCA,
 	ZXR_PCM_COUNT,
-};
-
-struct zxr_retained_dma {
-	struct snd_dma_buffer audio;
-	void *bdl;
-	dma_addr_t addr;
-	size_t size;
-};
-
-struct zxr_firmware_dma {
-	void *buf, *bdl;
-	dma_addr_t buf_dma, bdl_dma;
 };
 
 enum zxr_infx_control {
@@ -241,12 +229,72 @@ enum { DEVICE_AE7_AE9 = 0x0010,	/* every AE-9 and AE-7 seen (CA0132) */
 struct creative_ae9_bar_layout {
 	unsigned int	hda_bar;
 	unsigned int	ext_bar;
+	unsigned int	hda_min_size;	/* bytes the driver may touch (probe checks) */
 	unsigned int	ext_min_size;
 };
 
 /* ------------------------------------------------------------------ */
 /* Main driver data structure					  */
 /* ------------------------------------------------------------------ */
+/*
+ * A capture stream's reported position (creative_ae9_pcm.c, ae9_cap_pos()):
+ * kept a few frames behind LPIB, never below the boundary of the last
+ * period interrupt, never moving back. Reset at each trigger start (the
+ * prepare before it reset the stream: LPIB 0).
+ */
+struct ae9_cap_pos {
+	u32	last;	/* frames last reported, 0 .. buffer_size - 1 */
+	u32	ioc;	/* LPIB (bytes) at the last period interrupt,
+			 * | AE9_CAP_IOC_SET until the guarded LPIB reaches
+			 * the boundary it passed (the IRQ handler sets it,
+			 * the pointer clears it); | AE9_CAP_IOC_FLOOR once
+			 * the pointer made it that boundary (frames) */
+	u32	next;	/* the boundary (frames) the next period interrupt
+			 * is for (the pointer's, under the stream lock);
+			 * AE9_CAP_NEXT_FIRST after the reset: the first
+			 * period's end */
+	u32	blank;	/* the mic only (input stream 0, ae9_cap_blank()):
+			 * frames of this start cleared across laps |
+			 * AE9_CAP_BLANK_ON while some are left; 0 = done
+			 * (the trigger start sets it, the pointer clears) */
+};
+#define AE9_CAP_IOC_SET		BIT(31)
+#define AE9_CAP_IOC_FLOOR	BIT(30)
+#define AE9_CAP_NEXT_FIRST	(~0U)
+#define AE9_CAP_BLANK_ON	BIT(31)
+
+struct ae9_retained_dma {
+	struct snd_dma_buffer audio;
+	void *bdl;
+	dma_addr_t addr;
+	size_t size;
+};
+
+struct ae9_retained_transfer {
+	void *buf, *bdl;
+	dma_addr_t buf_dma, bdl_dma;
+	size_t buf_size, bdl_size;
+};
+
+/*
+ * DMA ownership must outlive the binding when remove cannot prove that
+ * every engine stopped. No ALSA, MMIO or workqueue pointers live here.
+ */
+struct ae9_dma_owner {
+	struct list_head quarantine;
+	struct pci_dev *pci;
+	struct ae9_retained_dma retained[30];
+	struct ae9_retained_transfer retained_transfer[30];
+	struct ae9_retained_transfer rings;
+	struct ae9_retained_transfer position;
+	int domain;
+	u8 bus, devfn;
+	bool direct_recovery;
+	bool override_installed;
+	bool pinned;
+	bool quarantined;
+};
+
 struct creative_chip {
 	struct pci_dev		*pci;
 	struct device		*dev;
@@ -260,10 +308,15 @@ struct creative_chip {
 	bool			dma_dumped;	/* stream DMA dumped at the first command timeout */
 	bool			card_hung;	/* on the bus, but the codecs stopped
 						 * answering commands (corb.c) */
+	bool			suspend_dma_stopped; /* all engines stopped before suspend */
+	bool			rings_stopped;	/* both command engines confirmed stopped */
+	bool			dma_fault;	/* unconfirmed DMA stop, latched until detach */
 	unsigned int		corb_to_run;	/* verb timeouts in a row */
-	bool			unloading;	/* remove/probe failure/power-off: no
-						 * dead_work or dead notice any more
-						 * (the PCMs and card go away) */
+	bool			unloading;	/* block START and ALSA fault notifications */
+	bool			dma_recovery_closed; /* all fault producers drained */
+	struct ae9_dma_owner	*dma_owner;
+	bool			detach_drained;
+	bool			dma_released;
 	atomic_t		bdl_leaks;	/* BDLs kept: their stream didn't stop */
 	bool			asmedia;	/* behind an ASMedia ASM1083/1085 bridge */
 	u8			br_discards;	/* bridge log lines that found its discard timer
@@ -338,6 +391,7 @@ struct creative_chip {
 	u16			cap_format;	/* capture stream format for the start block */
 	u8			cap_adc;	/* the converter recording now: 0 = ADC 0x07 (the
 						 * mic, always on the AE-9); the AE-7's Line-In 0x08 */
+	struct ae9_cap_pos	cap_pos;	/* its reported position (ae9_cap_pos()) */
 	/* optical (codec 2's S/PDIF converters, creative_ae9_pcm.c) */
 	bool			spdif_out;	/* "Optical Out Playback Switch" */
 	bool			spdif_mirror;	/* "Optical Out Mirror Switch" */
@@ -372,6 +426,7 @@ struct creative_chip {
 		ktime_t		sil_t0;
 		ktime_t		sil_period;
 		struct delayed_work sense_work;
+		struct ae9_cap_pos pos;	/* reported position (ae9_cap_pos()) */
 		u32		last_lpib;
 		unsigned int	irqs;		/* period interrupts (IRQ handler) */
 		unsigned int	last_irqs;
@@ -495,10 +550,10 @@ struct creative_chip {
 	u8			rt_moved_n;
 	bool			rt_direct_swept;	/* Direct Mode: stale DSP -> DAC routes swept */
 	int			dsp_done;
-	int			standup_done; /* set after ae9_standup completes — disables keepalive CORB reads */
 	unsigned int		scp_busy_words;	/* DSP words not sent: no room after 2 s */
 	unsigned int		scp_full_words;	/* DSP words answered "command queue full" */
 	unsigned int		scp_unsure_words;	/* DSP words whose status couldn't be read (twice) */
+	unsigned int		scp_stray_replies;	/* DSP replies nobody waited for (scp_mutex) */
 	unsigned int		unmute_resends;	/* DSP output unmutes resent: read back still muted (or the read failed) */
 	unsigned int		unmute_stuck;	/* times it stayed muted after 10 unmutes */
 	unsigned int		rirb_late;	/* RIRB entries read again: RIRBWP was ahead of the entry in memory */
@@ -564,6 +619,11 @@ struct creative_chip {
 	u32			dac_start_key;	/* rate row + output the DAC start commands
 						 * were last sent for; 0 = unknown (any DAC
 						 * command or a resume clears it) */
+	bool			spdif_tx_used;	/* the AE-9: the S/PDIF transmitter's words
+						 * (0x18a020/24/28) written since the bring-up
+						 * (44.1 kHz family, DSD64): the cold values back
+						 * at power-down (seq_run.c; the AE-7 / AE-5:
+						 * ae7.tx_used) */
 	unsigned int		in05_ch;	/* DSP input stream 0x05 channels (DSP-mode bind), 0 = off */
 	bool			dsp_primed;
 	bool			dsp_active;	/* DSP mode routing is up */	/* a full start block ran since bring-up */
@@ -577,8 +637,6 @@ struct creative_chip {
 	unsigned int		hu_ticks;
 	struct snd_kcontrol	*hu_vol_ctl;
 	struct snd_kcontrol	*hu_mute_ctl;
-	void			*corb_keep, *rirb_keep;	/* rings parked over suspend */
-	dma_addr_t		corb_keep_dma, rirb_keep_dma;
 	struct work_struct	resume_work;
 	bool			suspended;
 	bool			resuming;	/* bring-up from resume: fail fast */
@@ -745,14 +803,14 @@ struct creative_chip {
 	bool			zxr_capture_dirty, zxr_boost_dirty;
 	struct mutex		zxr_mutex;
 	spinlock_t		zxr_start_lock; /* PCM START versus route changes */
-	struct zxr_retained_dma	zxr_retained[ZXR_PCM_COUNT];
-	struct zxr_firmware_dma	zxr_retained_firmware;
 	bool			zxr_in_reset; /* confirmed GCTL reset; under zxr_mutex */
 	bool			zxr_codec_valid;
 	bool			zxr_streams_touched;
 	bool			zxr_irq_registered;
 	bool			zxr_optical_pcm; /* SD6 reserved for optical */
 	bool			zxr_optical_ready;
+	bool			zxr_spdif_sent_valid;
+	bool			zxr_router_read; /* excludes PCM START under zxr_start_lock */
 	bool			zxr_optical_touched;
 	bool			zxr_optical_retry_blocked;
 	bool			zxr_optical_nonaudio;
@@ -819,6 +877,9 @@ struct creative_chip {
 	 * connects later is adopted from STATESTS. Counters are for debugfs
 	 * state only. */
 	bool			zxr_dbpro_unresponsive;
+	bool			zxr_dbpro_quiescing;
+	u32			zxr_dbpro_generation;
+	struct work_struct	zxr_dbpro_work;
 	unsigned int		zxr_dbpro_wakes;
 	unsigned int		zxr_dbpro_gone;
 	unsigned int		zxr_dbpro_hotplug;
@@ -831,16 +892,14 @@ struct creative_chip {
 	bool			zxr_winfw_unmute_logged;
 };
 
-extern const struct ae9_board ae9_board_zxr;
 int creative_zxr_load_firmware(struct creative_chip *chip);
 bool creative_zxr_winfw_abi(const struct creative_chip *chip);
 int creative_zxr_pcm_init(struct creative_chip *chip);
 int creative_zxr_hold_reset(struct creative_chip *chip);
-void creative_zxr_release_dma(struct creative_chip *chip);
-void creative_zxr_release_firmware_dma(struct creative_chip *chip);
 int creative_zxr_wake_dbpro_node(struct creative_chip *chip, u8 nid,
 				ktime_t deadline, bool *stayed_asleep);
 int creative_zxr_dbpro_ready(struct creative_chip *chip);
+void creative_zxr_dbpro_work(struct work_struct *work);
 void creative_zxr_dbpro_invalidate(struct creative_chip *chip, bool lost);
 void creative_zxr_optical_shutdown(struct creative_chip *chip);
 int creative_zxr_stop_playback(struct creative_chip *chip, bool reprepare);
@@ -852,10 +911,6 @@ int creative_zxr_prepare_capture(struct creative_chip *chip, u8 binding);
 int creative_zxr_prepare_wuh(struct creative_chip *chip);
 void creative_zxr_monitor_sync(struct creative_chip *chip);
 int creative_zxr_line_in_prepare_locked(struct creative_chip *chip);
-int creative_zxr_bdl_fill(__le32 *bdl, unsigned int period,
-			  unsigned int periods, dma_addr_t addr,
-			  unsigned int max_entries);
-
 static inline bool ae9_is_zxr(const struct creative_chip *chip)
 {
 	return chip->board == &ae9_board_zxr;
@@ -870,6 +925,11 @@ static inline bool ae9_is_zxr(const struct creative_chip *chip)
  */
 void creative_ae9_dead_notify(struct creative_chip *chip);
 void creative_ae9_dma_dump(struct creative_chip *chip, const char *why);
+void creative_ae9_release_dma_owner(struct ae9_dma_owner *owner);
+void creative_ae9_release_transfer(struct device *dev, struct ae9_retained_transfer *held);
+void creative_ae9_release_retained_dma(struct creative_chip *chip);
+void creative_ae9_dma_fault(struct creative_chip *chip);
+bool creative_ae9_dma_contain(struct creative_chip *chip);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);
 void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
@@ -885,7 +945,8 @@ void creative_ae9_r51_reset(struct creative_chip *chip);
  * a setting that never reaches it. */
 static inline bool creative_ae9_dead(const struct creative_chip *chip)
 {
-	return chip->card_gone || chip->card_hung;
+	return READ_ONCE(chip->card_gone) || READ_ONCE(chip->card_hung) ||
+	       READ_ONCE(chip->dma_fault);
 }
 
 static inline bool creative_ae9_gone(struct creative_chip *chip, const char *where)
@@ -924,6 +985,7 @@ static inline size_t ae9_dma_size(struct creative_chip *chip, size_t n)
 /* creative_ae9_corb.c */
 int creative_ae9_corb_init(struct creative_chip *chip);
 void creative_ae9_corb_free(struct creative_chip *chip);
+void creative_ae9_corb_release(struct creative_chip *chip);
 int  creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb);
 int creative_ae9_corb_send_verb_sync(struct creative_chip *chip,
 				     u32 verb, u32 *resp);
@@ -1111,6 +1173,7 @@ void creative_ae9_fx_hp_work(struct work_struct *w);
 void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channels);
 void creative_ae9_fx_spk_follow_work(struct work_struct *w);
 void creative_zxr_spk_follow(struct creative_chip *chip, unsigned int channels);
+void creative_zxr_spk_follow_work(struct work_struct *w);
 void creative_ae9_dsp_switch_kick(struct creative_chip *chip);
 /*
  * The rates a stream can play through the DSP: 48 and 96 kHz (pcm_open
@@ -1134,6 +1197,8 @@ int creative_dsp_ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 			     size_t n, const char *what);
 int creative_dsp_ca0113_list_quiet(struct creative_chip *chip,
 				   const u8 (*cmds)[3], size_t n);
+int creative_dsp_ca0113_list_rmw07(struct creative_chip *chip, const u8 (*cmds)[3],
+				   size_t n, u8 keep07, const char *what);
 int creative_dsp_ca0113_out(struct creative_chip *chip, u8 val);
 int creative_dsp_ca0113_list_out(struct creative_chip *chip, const u8 (*cmds)[3],
 				 size_t n, const char *what);

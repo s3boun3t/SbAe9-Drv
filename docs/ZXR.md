@@ -5,9 +5,18 @@ unless the module gets `zxr=<PCI address>` and the selected unbound PCI
 function is handed to the driver before the native HDA driver binds it.
 The supported candidates are PCI `1102:0012`, subsystem `1102:0010` or
 `1102:0033`. Both require the main HDA codec subsystem ID `0x11020033`.
-The ZxR adds no PCI module alias. The AE-7 still uses its own `ae7=` option.
+The ZxR adds no PCI module alias. The AE-7 and AE-5 / AE-5 Plus keep their own `ae7=` and `ae5=`
+options.
 
 ## Source build and boot
+
+The review candidate uses module version `0.15.0-zxr5`. RPM specs expect
+the local archive `SbAe9-Drv-0.15.0-zxr5.tar.gz` with that directory
+prefix, generated from the exact integration commit. Its RPM version
+`0.15.0~zxr5` and Debian version `0.15.0~zxr5` sort before the upstream
+release; the DKMS module version follows the C definition. RPM builds
+need verification on the target distributions. The temporary boot addon
+is the procedure for qualification.
 
 Use the source DKMS installer or a DKMS package built from this branch.
 For the default Linux firmware path, the ZxR uses `ctefx.bin` from the
@@ -45,18 +54,86 @@ dependencies, the builder uses the matching `zstd`, `xz` or `gzip` tool
 and puts uncompressed copies in the addon.
 Pass the target kernel release, the base initrd, the built module,
 `/lib/firmware/ctefx.bin`, and an output path to the script. Load the
-resulting addon after the base initrd and set `zxr_acm=<PCI address>` on
+resulting addon after the base initrd on an experimental boot entry and set `zxr_acm=<PCI address>` on
 the experimental boot entry. The early probe uses that address for
 `zxr=` and passes through `zxr_d0_wait=0` or `zxr_d0_wait=1` when supplied.
+The hand-over helper retains the PCI override even if probe fails.
+Check the bound function's read-only `dma_state` attribute: only
+`active` indicates a usable probe. A retained or faulted binding, or an
+unbound function with the override set, must be left alone for recovery.
+To return to the native driver, shut down and power off completely, then
+boot the original entry without the addon and without either ZxR slot
+option. Never clear the override or force an unbind on an unconfirmed
+DMA fence. Follow the common detachment procedure for an ordinary unload.
 
 The packages install the ZxR PipeWire profile and short labels. For a
 source installation, `config/89-zxr-pipewire.rules` selects
 `config/creative-zxr.conf` when the ZxR is bound to this driver. Install
 the rule under the distribution's udev rules directory, the profile
-under the ALSA card profile `mixer/profile-sets` directory and the two
+under the ALSA card profile `mixer/profile-sets` directory and the three
 `creative-zxr-*.conf` paths under `mixer/paths`. With WirePlumber 0.5 or
 later, install `config/61-zxr-names.conf` under `wireplumber.conf.d`.
 Use the analog 5.1 profile with the speaker route in DSP mode.
+
+## PCM and capture
+
+The ZxR uses the common 0.15.0 BDL builder: all entries end at 4 KiB bus
+address boundaries or period ends. The previously advertised period and
+buffer ranges remain. Capture uses the common LPIB correction; the first
+3 ms of each new microphone recording are cleared before ALSA receives
+them. This also handles the ZxR's S16_LE format. What U Hear and DBpro
+capture use the position correction without the microphone blank.
+
+| PCM device | Path |
+| --- | --- |
+| 0 | Processed playback (ACM or speakers) and ACM mic |
+| 1 | Direct Stereo playback |
+| 2 | What U Hear capture, when a third input descriptor exists |
+| 3 | DBpro optical input, if present |
+| 4 | DBpro optical PCM output, if present and a separate output descriptor is free |
+| 5 | DBpro encoded passthrough (S16_LE) sharing PCM 4's DMA |
+| 6 | DBpro rear RCA input, if present and a fourth input descriptor exists |
+
+Use `ae9-optical-passthrough FILE hw:ZxR,4` with a connected receiver and
+an identified DBpro. The explicit device selects the same IEC958 control
+used by the AE-series tool. PCM 5 also supports raw IEC61937. The optical
+mirror uses the shared binding mechanism for stereo through 96 kHz when
+its switch is enabled and no independent optical PCM is configured. With DBpro
+absent the analog profiles work independently of the optional optical
+mapping. The DBpro capture and optical playback devices are registered
+only at probe; attaching the board after probe needs a new probe for
+missing PCMs. The existing wake/recovery paths handle a registered DBpro
+that has gone to sleep or stopped answering.
+
+The Master starts at -36 dB on a fresh probe. The packaged per-card
+route default applies on WirePlumber 0.5.14 and later; earlier 0.5 versions
+use the global default. Saved ALSA and WirePlumber values can override
+both. Check the actual volume and mute before starting playback. The
+Direct Stereo PCM uses software volume; Master Playback Switch also
+controls its pin. Raw ALSA clients on PCM 1 must control their sample level.
+PCM 0 cannot bind the Direct DAC. An inactive playback endpoint may be
+prepared for ACP probing without a converter binding; it refuses START
+until the output is selected and prepare is repeated. A Direct stream
+invalidated when changing to DSP above 96 kHz requires new hw_params or
+close. The ACM Gain Applied control reports the last confirmed relay
+state (Unknown, Low, or High), independently of the stored gain request.
+
+The `direct-stereo` mapping exposes RCA and ACM headphones as two ports
+on PCM 1. RCA has the higher priority. The two paths select `Direct Stereo`
+and set `Direct Output` to `Speakers` or `Headphones`. Check the shared
+software level before switching. A restored port or level can override
+the default. Verify both ports and the active route on the target system.
+
+The optional DBpro input profiles can be selected independently of the
+other DBpro devices. Profile probing and saved volume restoration still
+need hardware validation with ACP and WirePlumber. The 5.1 What U Hear
+layout and optional speaker polarity, crossover and subwoofer gain are
+experimental; receiver compatibility and effect response need measurement.
+
+The ZxR debugfs directory is named by its PCI address. The `state` and
+`jack` files, read-only command whitelist and the common 0.15 `router`
+dump are available. Close all streams before reading `router` on a ZxR;
+the read is refused or stopped if the card is busy or stops answering.
 
 ## Hardware validation
 

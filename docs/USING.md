@@ -8,7 +8,9 @@ PySide6), and follows the knob and alsamixer live. The controls named here
 are also in `alsamixer -c AE9` and `amixer -c AE9`.
 
 This page is about the AE-9. The Sound Blaster AE-7 (experimental, opt-in
-since 0.13.0) has its own page: [AE7.md](AE7.md).
+since 0.13.0) has its own page: [AE7.md](AE7.md), and so has the Sound
+BlasterX AE-5 / AE-5 Plus (experimental, opt-in since 0.15.0):
+[AE5.md](AE5.md).
 
 - [The head unit](#the-head-unit)
 - [Playback](#playback)
@@ -138,6 +140,15 @@ v0.22.1 (it writes `pcm_dsd=0`), or write the line above.
 - **DSD64 only** (2.8224 MHz). DSD128/256 files play as PCM (any player
   converts them). The card can't clock DSD128: its I2S block has no 44.1 kHz
   family rate above 88.2 kHz (tested).
+- **The AE-7** (since 0.14.2): the same, on `hw:AE7,0` with its "Direct
+  Mode Switch" on, on the headphones (the Front jack: same path, not
+  tested), once you opt in: SbAe9-SBC v0.30.0 and later have a switch
+  (Settings > Device), or set `ae7_dsd=1` (off by default; `pcm_dsd`
+  stays on). To keep the option across boots:
+  `echo "options snd-hda-codec-creative-ae9 ae7_dsd=1" | sudo tee /etc/modprobe.d/ae9-ae7-dsd.conf`
+  (the file SBC writes). Tested on a Tsi381 AE-7. An output switch there
+  keeps the stream playing (the DAC is muted across it; not card-tested
+  yet). Start at a low volume.
 - **Direct Mode only**, on the card's RCA out and the head unit's headphones
   (not Rear, Center/Sub or optical). Direct Mode off stops a DSD stream.
   An output switch stops it too; the player starts it again, and since
@@ -323,7 +334,7 @@ In PipeWire each is its own source of the AE-9's card profile.
   `amixer -c AE9 cset name='Voice Clarity Capture Switch' on`, then
   `amixer -c AE9 cset name='Noise Reduction Capture Switch' on` and
   `amixer -c AE9 cset name='Mic EQ Capture Enum' 'Preset 10 - Improve clarity'`.
-  On the AE-7 only, "Noise Reduction Capture Volume" (0-100, default 0) is
+  On the AE-7 and AE-5 only, "Noise Reduction Capture Volume" (0-100, default 0) is
   Sound Blaster Command's Noise Reduction slider (0 = its "Low" end); it
   acts while Noise Reduction is on. Its top end is inferred, not yet checked
   against Windows.
@@ -387,7 +398,7 @@ In PipeWire each is its own source of the AE-9's card profile.
 Both ways, stereo, on the card's optical jacks.
 
 - **Optical out** is its own output: PCM device 4, `hw:AE9,4` ("AE-9 Optical
-  Out"; the "Optical Out" output in PipeWire), its own stream at 44.1-192 kHz (44.1-96 kHz on the AE-7),
+  Out"; the "Optical Out" output in PipeWire), its own stream at 44.1-192 kHz (44.1-96 kHz on the AE-7 and AE-5),
   16-bit or 24-bit in 32. It takes the stream as the app sends it, before the
   DSP: no SBX on it, and app volume shows on it but the knob and system volume
   don't (those set the card's analog output). Your receiver sets the level.
@@ -408,8 +419,9 @@ Both ways, stereo, on the card's optical jacks.
   `ae9-optical-passthrough movie.mkv` (needs ffmpeg, alsa-utils and
   `flock`; it sets the S/PDIF "non-audio" bit while it plays: `iecset -c
   <card> audio off`, the "IEC958 Playback Default" control on device 4).
-  Another card: `ae9-optical-passthrough movie.mkv hw:AE7,4` (or its number,
-  `hw:2,4`; with only an AE-7 in the PC that's the default); only that
+  Another card: `ae9-optical-passthrough movie.mkv hw:AE7,4` (or `hw:AE5,4`,
+  or its number, `hw:2,4`; with only an AE-7 or an AE-5 in the PC that's
+  the default); only that
   card's "Optical Out" output is paused, one run per card. Ctrl-C ends it
   cleanly. If the
   bit can't be cleared at the end, the output stays paused and the script
@@ -505,7 +517,8 @@ column); 128 or more is fine.
   0.4.11 shows all 9; older versions expect exactly 8 and show n/a).
   Since 0.12.11.
 - **"Card Model"** (read-only, any user, since 0.13.0): the card's name,
-  "Sound Blaster AE-9" (or "Sound Blaster AE-7"), for apps that show a
+  "Sound Blaster AE-9" (or "Sound Blaster AE-7", "Sound BlasterX AE-5",
+  "Sound BlasterX AE-5 Plus"), for apps that show a
   card's own controls. It's a card control, not a mixer one:
   `amixer -c AE9 cget iface=CARD,name='Card Model'`.
 - **Reloading the driver:** `ae9-reload` stops what holds the card,

@@ -9,7 +9,7 @@ snd-hda-codec-creative-ae9-objs := creative_ae9_core.o creative_ae9_corb.o creat
 # _pcm.c, _seq.c and _seq_run.c, which #include them at their end (kbuild
 # tracks them as those objects' dependencies). Every source file listed
 # here and there must be in the module's source tree (DKMS, packages).
-# The experimental ZxR files and creative_board_id.c are included the same way.
+# The experimental ZxR files are included the same way.
 
 obj-m += snd-hda-codec-creative-ae9.o
 
@@ -17,6 +17,10 @@ obj-m += snd-hda-codec-creative-ae9.o
 # (RHEL 10's 6.12) have it backported, Ubuntu 24.04's 6.8 doesn't: check
 # the kernel's own header instead of its version
 ccflags-y += $(shell grep -qs 'void hrtimer_setup\b' $(srctree)/include/linux/hrtimer.h && echo -DAE9_HAVE_HRTIMER_SETUP)
+
+# The older PCI driver_set_override() takes the device mutex itself.
+# Detect the newer generic helper, which can run with that mutex held.
+ccflags-y += $(shell grep -qs 'static inline int device_set_driver_override' $(srctree)/include/linux/device.h && echo -DAE9_HAVE_DEVICE_DRIVER_OVERRIDE)
 
 # make AE9_TEST=1: a test build, with the fault-injection hooks
 # rirb_inject, rirb_inject_us, hung_inject, dsp_fail_inject and

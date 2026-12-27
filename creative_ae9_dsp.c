@@ -282,19 +282,7 @@ static int chipio_send(struct creative_chip *chip, unsigned int reg,
 	unsigned int res;
 	unsigned long timeout;
 
-	/*
-	 * After standup the 8051 is in audio-loop mode and stops servicing
-	 * CORB promptly. Retry loops here cause 1s+ timeouts per ChipIO op
-	 * that cascade into CORB ring jams. Use a single fast attempt: if
-	 * the chip is not immediately ready, return -EIO and let the caller
-	 * proceed anyway — most ChipIO writes in the PCM start path are
-	 * not strictly required to poll for completion.
-	 */
-	if (chip->standup_done) {
-		res = dsp_read(chip, WIDGET_CHIP_CTRL, reg, data);
-		return (res == VENDOR_STATUS_CHIPIO_OK) ? 0 : -EIO;
-	}
-
+	/* until the ChipIO status reads ready, up to 1 s (-EIO after) */
 	timeout = jiffies + msecs_to_jiffies(1000);
 	do {
 		res = dsp_read(chip, WIDGET_CHIP_CTRL, reg, data);
@@ -378,19 +366,8 @@ static int dspio_send(struct creative_chip *chip, unsigned int reg,
 	unsigned long timeout;
 
 	/*
-	 * Post-standup: single attempt only. The 8051 is in audio-loop mode;
-	 * the retry loop's dsp_read() calls block on CORB for 1s each and
-	 * fill the ring. If the SCP queue accepts the write on the first try,
-	 * great; if not, return -EIO and let the caller proceed.
-	 */
-	if (chip->standup_done) {
-		res = dsp_read(chip, WIDGET_DSP_CTRL,
-			       reg | ((data >> 8) & 0xff),
-			       data & 0xff);
-		return (res >= 0 && res != VENDOR_STATUS_DSPIO_BUSY) ? res : -EIO;
-	}
-
-	/*
+	 * Sent again while the DSP answers busy, up to 1 s (-EIO after).
+	 *
 	 * HDA verb encoding: creative_ae9_verb(cad, nid, verb, payload) puts
 	 * 'verb' in bits [19:8] (12 bits) and 'payload' in bits [7:0] (8 bits).
 	 * For SCP writes, 'data' is a 16-bit value. Encoding only in payload
@@ -556,7 +533,8 @@ static int dspio_write(struct creative_chip *chip, unsigned int scp_data)
 	inject = scp_full_inject_take(chip);
 
 	for (tries = 1; ; tries++) {
-		/* dspio_send() returns -EIO for a half the DSP answers busy */
+		/* dspio_send() returns -EIO for a half the DSP answers busy
+		 * for 1 s */
 		status = dspio_send(chip, VENDOR_DSPIO_SCP_WRITE_DATA_LOW,
 				    scp_data & 0xffff);
 		if (status < 0)
@@ -960,6 +938,11 @@ static int scp_read_reply(struct creative_chip *chip, u32 *hdr, u32 *data,
  * every read waits out busy and stops on status 3 (the blind version of
  * this broke DSP mode, build E08FCE05). Then the announcement count is
  * level again, so a miscount can't carry over to the next GET.
+ *
+ * Each reply cleared here, and each a GET drops as another request's, is
+ * counted (scp_stray_replies, debugfs state): an error reply to a SET, or
+ * a message the DSP bounced (a slip, as the AE-5's trace showed once),
+ * which only the log told before. Nothing is sent again.
  */
 static void scp_drain_announced(struct creative_chip *chip)
 {
@@ -977,6 +960,7 @@ static void scp_drain_announced(struct creative_chip *chip)
 			break;
 		if (n < 0)
 			break;
+		chip->scp_stray_replies++;
 		dev_info_ratelimited(chip->dev,
 			"scp: cleared a reply nobody waited for: hdr 0x%08x (%d words, first 0x%08x)\n",
 			hdr, n, n > 0 ? junk[0] : 0);
@@ -1142,6 +1126,7 @@ static int dspio_scp_unlocked(struct creative_chip *chip, int mod_id,
 						goto have_reply;
 					}
 					dropped++;
+					chip->scp_stray_replies++;
 					dev_info_ratelimited(chip->dev,
 						"scp GET mid=0x%02x req=0x%02x: dropped an unannounced reply for another request (hdr 0x%08x)\n",
 						mod_id, req, h);
@@ -1175,6 +1160,7 @@ static int dspio_scp_unlocked(struct creative_chip *chip, int mod_id,
 				break;
 			if (got >= 0) {
 				dropped++;
+				chip->scp_stray_replies++;
 				dev_info_ratelimited(chip->dev,
 					"scp GET mid=0x%02x req=0x%02x: dropped a reply for another request (hdr 0x%08x)\n",
 					mod_id, req, scp_reply.hdr);
@@ -1443,12 +1429,45 @@ static const struct ae9_dsp_image_seg *seg_next(const struct ae9_dsp_image_seg *
 /* Program and start a DSP transfer stream (descriptor at BAR0 + sdoff,
  * stream tag) over the prepared buffer. Its reset not confirmed
  * (creative_ae9_sd_reset(), logged): not started, an error. */
+/* Keep coherent transfer buffers under the same controller lifetime as
+ * PCM allocations. A fault latches out all further transfers.
+ */
+static void ae9_retain_transfer(struct creative_chip *chip, unsigned int base,
+				void *buf, dma_addr_t buf_dma, size_t buf_size,
+				void *bdl, dma_addr_t bdl_dma, size_t bdl_size)
+{
+	struct ae9_retained_transfer *held =
+		&chip->dma_owner->retained_transfer[(base - 0x80) / 0x20];
+
+	*held = (struct ae9_retained_transfer) {
+		.buf = buf, .buf_dma = buf_dma, .buf_size = buf_size,
+		.bdl = bdl, .bdl_dma = bdl_dma, .bdl_size = bdl_size,
+	};
+	creative_ae9_dma_fault(chip);
+	atomic_inc(&chip->bdl_leaks);
+	creative_ae9_health_notify(chip);
+}
+
+void creative_ae9_release_transfer(struct device *dev,
+				   struct ae9_retained_transfer *held)
+{
+	if (held->buf)
+		dma_free_coherent(dev, held->buf_size, held->buf, held->buf_dma);
+	if (held->bdl)
+		dma_free_coherent(dev, held->bdl_size, held->bdl, held->bdl_dma);
+	memset(held, 0, sizeof(*held));
+}
+
 static int xfer_stream_run(struct creative_chip *chip, unsigned int sdoff,
 			   unsigned int tag, dma_addr_t bdl_dma)
 {
 	void __iomem *sd = chip->hda_regs + sdoff;
-	int err = creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 50, 50,
-					"DSP transfer start");
+	int err;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	err = creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 50, 50,
+				    "DSP transfer start");
 
 	if (err)
 		return err;
@@ -1487,6 +1506,9 @@ static bool xfer_stream_stop(struct creative_chip *chip, unsigned int sdoff,
 		udelay(10);
 	}
 	if (ctl & SD_CTL_DMA_START) {
+		if (pci_dev_is_disconnected(chip->pci))
+			return true;
+		creative_ae9_dma_fault(chip);
 		/* still fetching: leave it alone; the caller must not free
 		 * its buffers (2026-11-07 14:45:14: freed under a running
 		 * stream, the card wrote into them, IOMMU faults, dead DSP) */
@@ -1496,7 +1518,11 @@ static bool xfer_stream_stop(struct creative_chip *chip, unsigned int sdoff,
 	}
 	/* RUN reads 0: the buffers are safe whatever the reset's outcome
 	 * (not confirmed: logged and counted there) */
-	creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 0, 0, "DSP transfer stop");
+	if (creative_ae9_sd_reset(chip, sdoff, SD_CTL_STREAM_RESET, 0, 0, 0,
+				  "DSP transfer stop")) {
+		creative_ae9_dma_fault(chip);
+		return false;
+	}
 	writel(0, sd + AZX_REG_SD_BDLPL);
 	writel(0, sd + AZX_REG_SD_BDLPU);
 	readl(sd + AZX_REG_SD_CTL);	/* flush the posted writes */
@@ -1507,7 +1533,7 @@ static int dsp_overlay_xfer_once(struct creative_chip *chip, u32 *chan_out);
 
 static int dsp_overlay_xfer(struct creative_chip *chip, u32 *chan_out)
 {
-	if (chip->card_gone)
+	if (creative_ae9_dead(chip))
 		return -ENODEV;
 	return dsp_overlay_xfer_once(chip, chan_out);
 }
@@ -1659,9 +1685,9 @@ out:
 	 * stream first (its one chance to free a stuck engine), and these
 	 * buffers stay out of reach (never seen in 323 boots, 2026-11-15) */
 	if (stuck) {
-		dev_warn(chip->dev, "overlay: the transfer stream didn't stop; its buffer and BDL are kept, not freed (%d kept)\n",
-			 atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
+		ae9_retain_transfer(chip, OVL_SD, buf, buf_dma,
+				    ae9_dma_size(chip, OVL_BUF_BYTES), bdl, bdl_dma,
+				    ae9_dma_size(chip, 16 * OVL_BDL_ENTRIES));
 	}
 	if (buf && !stuck)
 		dma_free_coherent(chip->dev, ae9_dma_size(chip, OVL_BUF_BYTES), buf, buf_dma);
@@ -2116,7 +2142,9 @@ inval:
 out:
 	if (!stopped) {
 		/* the card may still read/write them: never free (small leak) */
-		dev_err(chip->dev, "headphone profile: transfer stream didn't stop; keeping its buffers\n");
+		ae9_retain_transfer(chip, HPEQ_SD, buf, buf_dma,
+				    ae9_dma_size(chip, OVL_BUF_BYTES), bdl, bdl_dma,
+				    ae9_dma_size(chip, 16 * OVL_BDL_ENTRIES));
 		/* armed and possibly still moving: not a "retry is safe" case (B3) */
 		ret = -EREMOTEIO;
 	} else {
@@ -2228,8 +2256,14 @@ int creative_dsp_boot_handshake(struct creative_chip *chip)
 			if (i == 0 && dsp_fail_fast(chip) &&
 			    time_after(jiffies, t0 + msecs_to_jiffies(2000)))
 				break;
-			/* Windows: the first GET reads 1, the next ~110 ms
-			 * later reads 3 (15 of 15 captures) */
+			/* Windows polls each state adaptively: a GET that
+			 * disagrees, another 105-113 ms later. On the AE-9 the
+			 * first GET after state 3 reads 1, the next 3 (15 of
+			 * 15 AE-9 captures); on the AE-5 Plus that held in 1 of
+			 * 3 cold / warm starts (the others read 0 first), and
+			 * states 5 and 0 once lagged one poll each (deep dive
+			 * A). Ours: 105 ms after state 3, 20 ms after the
+			 * others, 10 tries: enough on both */
 			msleep(i == 0 ? 105 : 20);
 		}
 		dev_info(chip->dev,
@@ -2636,22 +2670,6 @@ struct ae9_dma_engine {
 	unsigned char stream_tag;
 };
 
-/* Called after a confirmed controller reset or PCI disconnection. */
-void creative_zxr_release_firmware_dma(struct creative_chip *chip)
-{
-	struct zxr_firmware_dma *held = &chip->zxr_retained_firmware;
-
-	lockdep_assert_held(&chip->zxr_mutex);
-	if (!held->buf)
-		return;
-
-	dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
-			  held->buf, held->buf_dma);
-	dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES),
-			  held->bdl, held->bdl_dma);
-	*held = (struct zxr_firmware_dma) {};
-}
-
 /* Reset the download stream (read position back to 0) and reprogram it,
  * the same register steps as dma_prepare(). The reset not confirmed
  * (creative_ae9_sd_reset(), logged): an error, nothing programmed. */
@@ -2753,63 +2771,25 @@ static int dma_cleanup(struct ae9_dma_engine *dma)
 {
 	struct creative_chip *chip = dma->chip;
 	unsigned int base = dspload_stream_base(chip);
-	void __iomem *sd_ctl = chip->hda_regs + base + AZX_REG_SD_CTL;
-	bool keep_buffers;
 	int err;
-	u32 ctl;
 
-	ctl = readl(sd_ctl) & SD_CTL_WMASK;
-	writel(ctl & ~SD_CTL_DMA_START, sd_ctl);
-	wmb();
-	/* Windows resets the download stream right after the transfer. Not
-	 * confirmed (logged): the stream may still fetch them, so the buffers
-	 * are kept, a small leak, as ae9_bdl_may_free() keeps a BDL */
+	if (!dma->buf && !dma->bdl)
+		return 0;
 	err = creative_ae9_sd_reset(chip, base, SD_CTL_STREAM_RESET, 0,
 				    50, 50, "firmware download end");
-	keep_buffers = !ae9_is_zxr(chip) && err == -EIO;
-	if (ae9_is_zxr(chip) && !pci_dev_is_disconnected(chip->pci)) {
-		int stop_err = readl_poll_timeout(sd_ctl, ctl,
-						 ctl != U32_MAX &&
-						 !(ctl & SD_CTL_DMA_START),
-						 50, 20000);
-
-		if (err || stop_err) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&chip->lock, flags);
-			WRITE_ONCE(chip->card_hung, true);
-			spin_unlock_irqrestore(&chip->lock, flags);
-			pci_clear_master(chip->pci);
-			dev_err(chip->dev,
-				"ZxR: firmware DMA reset or stop unconfirmed; bus mastering disabled\n");
-			err = err ?: stop_err;
-		}
-		keep_buffers = stop_err != 0;
+	if (err && !pci_dev_is_disconnected(chip->pci)) {
+		ae9_retain_transfer(chip, base, dma->buf, dma->buf_dma,
+				    ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
+				    dma->bdl, dma->bdl_dma,
+				    ae9_dma_size(chip, DSPLOAD_BDL_BYTES));
+	} else {
+		if (dma->buf)
+			dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE),
+					  dma->buf, dma->buf_dma);
+		if (dma->bdl)
+			dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES),
+					  dma->bdl, dma->bdl_dma);
 	}
-	if (keep_buffers) {
-		if (ae9_is_zxr(chip)) {
-			lockdep_assert_held(&chip->zxr_mutex);
-			chip->zxr_retained_firmware = (struct zxr_firmware_dma) {
-				.buf = dma->buf, .buf_dma = dma->buf_dma,
-				.bdl = dma->bdl, .bdl_dma = dma->bdl_dma,
-			};
-			dev_warn(chip->dev,
-				 "ZxR: retaining firmware DMA until controller reset\n");
-			dma->buf = dma->bdl = NULL;
-			return err;
-		}
-		dev_warn(chip->dev, "dspxfr: the download stream's buffers are kept, not freed (%d kept)\n",
-			 atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
-		dma->buf = dma->bdl = NULL;
-		return err;
-	}
-	if (dma->buf)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BUF_SIZE), dma->buf,
-				  dma->buf_dma);
-	if (dma->bdl)
-		dma_free_coherent(chip->dev, ae9_dma_size(chip, DSPLOAD_BDL_BYTES), dma->bdl,
-				  dma->bdl_dma);
 	dma->buf = dma->bdl = NULL;
 	return err;
 }
@@ -2819,6 +2799,12 @@ static void dma_run(struct ae9_dma_engine *dma, bool run)
 	struct creative_chip *chip = dma->chip;
 	u32 ctl = readl(chip->hda_regs + dspload_stream_base(chip) + AZX_REG_SD_CTL);
 
+	if (run && creative_ae9_dead(chip))
+		return;
+	if (ctl == U32_MAX) {
+		creative_ae9_dma_fault(chip);
+		return;
+	}
 	if (run)
 		ctl |= SD_CTL_DMA_START;
 	else
@@ -3063,12 +3049,11 @@ static int dspxfr_image_chan(struct creative_chip *chip,
 	unsigned int response, port_map_mask = 0;
 	int status, cleanup_status;
 
-	if (ae9_is_zxr(chip)) {
+	if (ae9_is_zxr(chip))
 		lockdep_assert_held(&chip->zxr_mutex);
-		if (chip->zxr_retained_firmware.buf)
-			return -EBUSY;
-	}
 
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
 	memset(&dma, 0, sizeof(dma));
 	dma.chip = chip;
 	hda_format = ae9_hda_format(sample_rate, channels);
@@ -3151,7 +3136,7 @@ cleanup_ports:
 	dspxfr_cleanup_verb(chip, 0x706, 0, "unbind");
 exit:
 	cleanup_status = dma_cleanup(&dma);
-	return ae9_is_zxr(chip) ? status ?: cleanup_status : status;
+	return status ?: cleanup_status;
 }
 
 /*
@@ -3295,9 +3280,13 @@ static int ca0113_cmd(struct creative_chip *chip, u8 group, u8 reg, u8 val,
  *
  * out: CA0113_OUT_NONE, or the head unit's output pair as
  * creative_dsp_ca0113_out() has it.
+ *
+ * keep07: the bits of a DAC 48/07 in the list taken from the last value
+ * written (chip->dac48_07) inside the mutex, the rest from the list (0:
+ * as given; creative_dsp_ca0113_list_rmw07()).
  */
 static int ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
-		       size_t n, unsigned int settle_us, int out)
+		       size_t n, unsigned int settle_us, int out, u8 keep07)
 {
 	struct ae9_dac_i2c *s = &chip->dac_i2c;
 	const char *again;
@@ -3314,6 +3303,7 @@ static int ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 		/* DAC 48/07: bits 7:5 filter, bit 0 mute. Keep the user's
 		 * "DAC Filter" choice through every replayed table. */
 		if (grp == 0x48 && reg == 0x07) {
+			val = (chip->dac48_07 & keep07) | (val & ~keep07);
 			val = (val & 0x1f) | chip->dac_filter_bits;
 			chip->dac48_07 = val;
 		}
@@ -3365,9 +3355,9 @@ static int ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 }
 
 static int ca0113_list_log(struct creative_chip *chip, const u8 (*cmds)[3],
-			   size_t n, const char *what, int out)
+			   size_t n, const char *what, int out, u8 keep07)
 {
-	int bad = ca0113_list(chip, cmds, n, CA0113_SETTLE_US, out);
+	int bad = ca0113_list(chip, cmds, n, CA0113_SETTLE_US, out, keep07);
 
 	if (chip->dsp_done)
 		ae9_dbg(chip, "ca0113_windows: %s, %zu commands\n", what, n);
@@ -3379,14 +3369,34 @@ static int ca0113_list_log(struct creative_chip *chip, const u8 (*cmds)[3],
 int creative_dsp_ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 			     size_t n, const char *what)
 {
-	return ca0113_list_log(chip, cmds, n, what, CA0113_OUT_NONE);
+	return ca0113_list_log(chip, cmds, n, what, CA0113_OUT_NONE, 0);
 }
 
 /* Same without the log line and with the short settle time (volume). */
 int creative_dsp_ca0113_list_quiet(struct creative_chip *chip,
 				   const u8 (*cmds)[3], size_t n)
 {
-	return ca0113_list(chip, cmds, n, CA0113_VOL_SETTLE_US, CA0113_OUT_NONE);
+	return ca0113_list(chip, cmds, n, CA0113_VOL_SETTLE_US, CA0113_OUT_NONE, 0);
+}
+
+/*
+ * A list whose DAC 48/07 is a read-modify-write of the last value written
+ * (chip->dac48_07): the bits in keep07 come from it, read inside the
+ * list's ca0113_mutex section, the others from the list (bits 7:5 are the
+ * user's filter in any case). The "DAC Filter" put (the filter bits; the
+ * mute bit kept) and the DSD mute (bit 0; the rest kept) used to read
+ * dac48_07 before the mutex, so one could send back the other's stale
+ * mute bit: a DSD stream left muted, or unmuted across the DAC's input
+ * change. what: logged and settled as creative_dsp_ca0113_list(); NULL:
+ * as creative_dsp_ca0113_list_quiet().
+ */
+int creative_dsp_ca0113_list_rmw07(struct creative_chip *chip, const u8 (*cmds)[3],
+				   size_t n, u8 keep07, const char *what)
+{
+	if (!what)
+		return ca0113_list(chip, cmds, n, CA0113_VOL_SETTLE_US,
+				   CA0113_OUT_NONE, keep07);
+	return ca0113_list_log(chip, cmds, n, what, CA0113_OUT_NONE, keep07);
 }
 
 /*
@@ -3413,14 +3423,14 @@ int creative_dsp_ca0113_out(struct creative_chip *chip, u8 val)
 {
 	const u8 cmd[1][3] = { { 0x48, 0x1d, val } };
 
-	return ca0113_list(chip, cmd, 1, CA0113_VOL_SETTLE_US, CA0113_OUT_SET);
+	return ca0113_list(chip, cmd, 1, CA0113_VOL_SETTLE_US, CA0113_OUT_SET, 0);
 }
 
 /* the playback start's list (creative_dsp_ca0113_list()): 48/1d, 48/19 as dac_1d says */
 int creative_dsp_ca0113_list_out(struct creative_chip *chip, const u8 (*cmds)[3],
 				 size_t n, const char *what)
 {
-	return ca0113_list_log(chip, cmds, n, what, CA0113_OUT_FOLLOW);
+	return ca0113_list_log(chip, cmds, n, what, CA0113_OUT_FOLLOW, 0);
 }
 
 /*
@@ -3874,6 +3884,15 @@ int creative_dsp_prepare(struct creative_chip *chip)
 
 
 /* ChipIO / DSPIO helpers used by Voice Clarity (restored after cleanup round 2) */
+/*
+ * One ChipIO control parameter. An id of 32 or more or a value of 8 or
+ * more takes the two-verb form (0x717/0x718), sent once the ChipIO status
+ * reads ready (chipio_send(): up to 1 s). Not ready by then: the pair is
+ * dropped, as mainline's chipio_set_control_param() does, but no longer
+ * silently: a dropped connection-point rate (Voice Clarity's MICOUT1, the
+ * 96 kHz code) leaves the mic on its old rate until the next Voice Clarity
+ * change.
+ */
 static void chipio_set_control_param(struct creative_chip *chip,
 				     int param_id, int param_val)
 {
@@ -3885,6 +3904,9 @@ static void chipio_set_control_param(struct creative_chip *chip,
 			  VENDOR_CHIPIO_PARAM_EX_ID_SET, param_id);
 		dsp_write(chip, WIDGET_CHIP_CTRL,
 			  VENDOR_CHIPIO_PARAM_EX_VALUE_SET, param_val);
+	} else {
+		dev_warn_ratelimited(chip->dev, "ChipIO parameter 0x%02x = 0x%02x not sent: ChipIO not ready after 1 s\n",
+				     param_id, param_val);
 	}
 }
 
@@ -4051,7 +4073,7 @@ static int cv_set(struct creative_chip *chip, int mid, int req, u32 val)
 #define CV_NR_LEVEL_MAX		100
 static bool cv_nr_level_board(const struct creative_chip *chip)
 {
-	return chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7;
+	return ae9_k2m_board(chip);	/* the AE-7's (and the AE-5's: the same Windows board class) */
 }
 
 /* v / 100 as IEEE-754 single bits, rounded to nearest (no FPU in the kernel):
@@ -4382,6 +4404,24 @@ static int cv_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
  * 0x23 = 1.0 puts the route back to 1, as a fresh DSP has it; the 0x37
  * mute stays 1.0 (monitor silent). Windows never turns this monitor on, so
  * it has no such message to copy.
+ *
+ * The AE-5 (AE9_CAP_MIC_MON since 2026-12-20): the same message on the same
+ * DSP image (Windows' AE-5 start-up sends 0x80/0x0d = 0, capture 2026-12-16
+ * post_dsp; LineMic1Monitor is CtxHda's generic DriverSettings value,
+ * FUN_00015d64, no card check), its mic on ADC 0x07 too (pin 0x12). Sound
+ * Blaster Command offers the AE-5 only Windows' "Listen to this device" (a
+ * host loop), so this is ours, as on the AE-9. Its callers hold the board's
+ * fx_lock (the AE-7 code's path_mutex: the record start/stop blocks it
+ * sends run under it there): mic_monitor_put(), the AE-7 code's resume and
+ * capture close.
+ *
+ * The AE-7 (since 0.15): the same, from the same evidence: Windows' AE-7
+ * start-up sends 0x80/0x0d = 0 (W3 seq 5094, W5 seq 4914), Sound Blaster
+ * Command has no switch for it (W3.12 and W5.9 were Windows' host loop),
+ * the same DSP image, the mic on ADC 0x07 (pin 0x12). The monitor taps the
+ * mic path: with "Multipurpose Input Select" on Line-In the jack goes to
+ * pin 0x11 / ADC 0x08 and the monitor carries nothing [inf: 30/28 = 0x3f
+ * moves the jack off pin 0x12]; uncaptured on the AE-7's card.
  */
 void creative_ae9_mic_monitor_apply(struct creative_chip *chip)
 {
@@ -4453,7 +4493,9 @@ static int mic_monitor_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	if (on == chip->cv.monitor)
 		return 0;
 	chip->cv.monitor = on;
+	AE9_CALL(chip, fx_lock, chip, true);	/* the AE-7 / AE-5: path_mutex (none on the AE-9) */
 	creative_ae9_mic_monitor_apply(chip);
+	AE9_CALL(chip, fx_lock, chip, false);
 	return 1;
 }
 
@@ -4489,7 +4531,7 @@ static const struct snd_kcontrol_new mic_monitor_control = {
 
 int creative_ae9_cv_controls_add(struct creative_chip *chip)
 {
-	if (ae9_has(chip, AE9_CAP_MIC_MON))	/* the DSP's mic monitor: the AE-9's */
+	if (ae9_has(chip, AE9_CAP_MIC_MON))	/* the DSP's mic monitor: the AE-9's, AE-7's, AE-5's */
 		snd_ctl_add(chip->card, snd_ctl_new1(&mic_monitor_control, chip));
 	if (ae9_has(chip, AE9_CAP_MIC_MON)) {
 		struct snd_kcontrol *kc = snd_ctl_new1(&mic_monitor_used_control, chip);

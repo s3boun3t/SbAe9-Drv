@@ -30,6 +30,7 @@ adapted, with the original copyright notices.
 | `creative_ae9_seq.h` | The names those two files share |
 | `creative_ae9_board.h` | The board layer (since 0.13.0): what a board has (head unit, inputs, SBX, Direct Mode, ...), the AE-7's state, and the hooks where the AE-7 takes over from the AE-9 code |
 | `creative_ae7.h`, `creative_ae7_*.c` | The Sound Blaster AE-7 (experimental, [AE7.md](AE7.md)), compiled into every build: each `.c` is `#include`d at the end of the AE-9 file whose code it uses. Its start-up as Windows sends it (`_seq.c`), output select, volume, the DAC's mute gate and Direct Mode (`_run.c`), playback, recording and What U Hear (`_pcm.c`), SBX's output settings and Speaker Config (`_fx.c`), the board, the `ae7` option, controls and lifecycle (`_core.c`) |
+| `creative_zxr_*.c` | Experimental ZxR ([ZXR.md](ZXR.md)): board bring-up, CA0132 sequences and ACM/DBpro controls, ZxR PCM routes, firmware and effects. The fragments use the common HDA ring, PCM BDL and capture position helpers. |
 | `extract_firmware.py`, `extract_overlay.py` | Extract the DSP firmware and overlay from Creative's `CtxHda.sys` |
 | `extract_hpeq.py` | Extracts the headphone profiles from Creative's installer (`AE9HPEQ/*.reg`) |
 | `dkms.conf`, `scripts/dkms-install.sh` | DKMS build and the source install |
@@ -62,5 +63,5 @@ AE-7 test options, `ae7_test` (the test kits' narrower levels) and
 `ae7_lanes` (the Rear and C/Sub channel map), described in the same
 section. A release build (a plain `make`, DKMS, the packages) has none of
 these options nor their code (since 0.12.15; the AE-7's since 0.13.0):
-`modinfo -p` lists 22 options there (with 0.13.0's `ae7`), 29 in a test
-build.
+`modinfo -p` lists 24 options there (0.15.0: with `ae7`, `ae7_dsd` and
+`ae5`), plus six ZxR options (30 in a release build, 37 in a test build).

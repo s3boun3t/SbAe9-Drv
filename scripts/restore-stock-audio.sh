@@ -15,9 +15,13 @@
 #   the AE-7's opt-in (ae9-ae7-enable): /etc/udev/rules.d/00-ae7-override.rules,
 #   /etc/modprobe.d/ae7-override.conf, its PipeWire rule and profile set,
 #   and the AE-7 test kits' files
+#   the AE-5's opt-in (ae9-ae5-enable): /etc/udev/rules.d/00-ae5-override.rules,
+#   /etc/modprobe.d/ae5-override.conf, its PipeWire rule and profile set
+#   the native DSD option files: /etc/modprobe.d/ae9-dsd.conf (pcm_dsd) and
+#   /etc/modprobe.d/ae9-ae7-dsd.conf (ae7_dsd), from SbAe9-SBC's switches
 # plus older file names from earlier versions of this project, and the
 # "*.off-vfio" copies scripts/toggle-ae9-mode.sh sets aside. Then clears an
-# AE-7's driver_override (not a parked one's), runs depmod, rebuilds the
+# AE-7's driver_override (not a parked one's) and an AE-5's, runs depmod, rebuilds the
 # initramfs and checks nothing of ours is left.
 #
 # Note: the stock snd_hda_intel + snd_hda_codec_ca0132 don't support the
@@ -77,14 +81,38 @@ FILES=(
     /usr/share/alsa-card-profile/mixer/paths/creative-ae9-speakers.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-ae9-headphones.conf
     /etc/modprobe.d/ae9-surround.conf
+    # the native DSD switches' option files (docs/USING.md; SbAe9-SBC's
+    # switches write them): pcm_dsd (the AE-9's, both cards) and ae7_dsd
+    /etc/modprobe.d/ae9-dsd.conf
+    /etc/modprobe.d/ae9-ae7-dsd.conf
     # the Sound Blaster AE-7 (experimental): the opt-in ae9-ae7-enable makes
     # and the AE-7's PipeWire files (a source install's copies)
     /etc/udev/rules.d/00-ae7-override.rules
     /etc/modprobe.d/ae7-override.conf
     /etc/udev/rules.d/89-ae7-pipewire.rules
     /usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
+    # the AE-5's PipeWire files (a source install's copies)
+    /etc/udev/rules.d/89-ae5-pipewire.rules
+    /usr/share/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
     /usr/local/share/creative-ae9/ae7/00-ae7-override.rules
     /usr/local/share/creative-ae9/ae7/ae7-override.conf
+    # the Sound BlasterX AE-5 / AE-5 Plus (experimental): the opt-in
+    # ae9-ae5-enable makes, and a source install's copies of it (nothing
+    # parked: the in-tree driver runs the AE-5)
+    /etc/udev/rules.d/00-ae5-override.rules
+    /etc/modprobe.d/ae5-override.conf
+    /usr/local/share/creative-ae9/ae5/00-ae5-override.rules
+    /usr/local/share/creative-ae9/ae5/ae5-override.conf
+    # ZxR profiles and udev hand-over (source installation).
+    /etc/udev/rules.d/01-zxr-override.rules
+    /etc/udev/rules.d/89-zxr-pipewire.rules
+    /usr/lib/udev/zxr-handover
+    /usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-output.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct-acm.conf
+    /etc/wireplumber/wireplumber.conf.d/61-zxr-names.conf
+    /usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf
     # the AE-7 test kits' files
     /etc/modprobe.d/ae7-kit.conf
     /etc/modules-load.d/ae7-kit.conf
@@ -102,7 +130,16 @@ FILES=(
     /etc/dracut.conf.d/creative-ae9.conf
 )
 
-echo "[1/4] Removing files..."
+# Quiesce before changing hand-over rules or clearing an override.
+for d in /sys/bus/pci/drivers/"$MOD"/*:*; do
+    [ -e "$d/dma_quiesce" ] || continue
+    echo "Quiescing DMA at ${d##*/}..."
+    if ! printf '1\n' > "$d/dma_quiesce"; then
+        echo "ERROR: DMA quiescence not confirmed; leaving the driver and rules in place." >&2
+        exit 1
+    fi
+done
+echo "[1/4] Preparing stock ownership..."
 # the AE-7 first: its opt-in pair out, and an AE-7 the stock driver would
 # hang parked. If that fails, stop before anything else is removed (the
 # opt-in files then still keep the AE-7 from snd_hda_intel).
@@ -116,16 +153,22 @@ if [ "$AE7_RC" != 0 ]; then
 fi
 PARKED=0
 if [ -e /etc/udev/rules.d/00-ae7-park.rules ] || [ -e /etc/modprobe.d/ae7-park.conf ]; then PARKED=1; fi
+# A pinned quarantined owner also prevents unloading; do not remove its
+# override or the driver files in that case.
+if lsmod | grep -q "^snd_hda_codec_creative_ae9 "; then
+    if ! modprobe -r "$MOD"; then
+        echo "ERROR: could not unload the driver; nothing removed." >&2
+        exit 1
+    fi
+fi
+
 for f in "${FILES[@]}" ; do
     for g in "$f" "$f.off-vfio"; do
         [ -e "$g" ] && rm -v "$g"
     done
 done
 
-echo "[2/4] Unloading the module if loaded..."
-if lsmod | grep -q "^snd_hda_codec_creative_ae9 "; then
-    modprobe -r "$MOD" 2>/dev/null || echo "  could not unload (in use); it will be gone after reboot"
-fi
+echo "[2/4] Restoring driver overrides..."
 # an AE-7 (PCI 1102:0010, subsystem 0x0081) marked for this driver: clear the
 # mark, so the stock driver may take it (fully at the next boot); a parked
 # AE-7 keeps it, so nothing takes it now either
@@ -138,6 +181,29 @@ for d in /sys/bus/pci/devices/*; do
         else
             echo > "$d/driver_override" && echo "  AE-7 at ${d##*/}: driver_override cleared"
         fi
+    fi
+done
+
+# an AE-5 / AE-5 Plus (PCI 1102:0012, subsystem 0x0051 or 0x0191) marked for
+# this driver: clear the mark (the in-tree driver takes it at the next boot)
+for d in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x0012 ] &&
+       { [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0051 ] || [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0191 ]; } &&
+       [ "$(cat "$d/driver_override" 2>/dev/null)" = "$MOD" ]; then
+        echo > "$d/driver_override" && echo "  AE-5 at ${d##*/}: driver_override cleared"
+    fi
+done
+
+# ZxR early hand-over leaves the override set. All bound owners have
+# been quiesced and the module successfully unloaded before this point.
+for d in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] &&
+       [ "$(cat "$d/device" 2>/dev/null)" = 0x0012 ] &&
+       [ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] &&
+       { [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0010 ] ||
+         [ "$(cat "$d/subsystem_device" 2>/dev/null)" = 0x0033 ]; } &&
+       [ "$(cat "$d/driver_override" 2>/dev/null)" = "$MOD" ]; then
+        echo > "$d/driver_override" && echo "  ZxR at ${d##*/}: driver_override cleared"
     fi
 done
 
@@ -178,9 +244,9 @@ fi
 
 echo ""
 if [ "$LEFT" = 0 ] && [ "$PARKED" = 1 ]; then
-    echo "=== Rollback complete. Reboot to finish (the stock drivers don't support the AE-9; an AE-7 stays parked, with no driver: docs/AE7.md, or run this again with --stock). ==="
+    echo "=== Rollback complete. Reboot to finish (the stock drivers don't support the AE-9; an AE-7 stays parked, with no driver: docs/AE7.md, or run this again with --stock; an AE-5 is theirs again). ==="
 elif [ "$LEFT" = 0 ]; then
-    echo "=== Rollback complete. Reboot to finish (the stock drivers don't support the AE-9; an AE-7 is theirs again). ==="
+    echo "=== Rollback complete. Reboot to finish (the stock drivers don't support the AE-9; an AE-7 or AE-5 is theirs again). ==="
 else
     echo "=== Rollback INCOMPLETE: see the items above. ==="
     exit 1

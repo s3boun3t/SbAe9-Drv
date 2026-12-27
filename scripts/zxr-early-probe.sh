@@ -65,16 +65,8 @@ if [ -d "/sys/module/$module" ]; then
 	fi
 fi
 
-clear_override()
-{
-	[ "$(cat "$override" 2>/dev/null)" = "$driver" ] || return 0
-	if ! printf '\n' > "$override"; then
-		log "could not clear driver override for $bdf"
-		return 1
-	fi
-}
-
-trap clear_override EXIT
+# Keep the override even after a failed probe: a retained DMA owner may
+# survive an unbind, and the PCI binding alone cannot prove quiescence.
 if ! printf '%s\n' "$driver" > "$override"; then
 	log "could not set driver override for $bdf"
 	exit 0
@@ -96,15 +88,12 @@ else
 fi
 bound=$(readlink "$device/driver" 2>/dev/null)
 if [ "${bound##*/}" = "$driver" ]; then
-	log "ZxR driver bound to $bdf"
-else
-	log "ZxR probe failed at $bdf; continuing native boot"
-	# If HDA is already registered, its modalias load alone will not
-	# reprobe this device. Release the override before requesting a probe.
-	if [ "$#" -eq 1 ]; then
-		clear_override || exit 1
-		trap - EXIT
-		[ -L "$device/driver" ] ||
-			printf '%s\n' "$bdf" > /sys/bus/pci/drivers_probe
+	state=$(cat "$device/dma_state" 2>/dev/null) || state=unknown
+	if [ "$state" = active ]; then
+		log "ZxR driver active at $bdf"
+	else
+		log "ZxR bound at $bdf (DMA state: $state); keeping driver override for recovery"
 	fi
+else
+	log "ZxR probe failed at $bdf; keeping driver override; cold boot for native recovery"
 fi

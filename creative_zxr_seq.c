@@ -36,6 +36,10 @@ static int zxr_param(struct creative_chip *chip, u8 id, u8 val)
 
 	err = read_poll_timeout(zxr_chip_status, io_err, io_err || !status,
 				1000, 100000, false, chip, &status);
+	if (err && !io_err)
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: ChipIO parameter %#x=%#x timed out, status %#x\n",
+				     id, val, status);
 	if (err || io_err)
 		return err ?: io_err;
 	err = zxr_chip_verb(chip, VENDOR_CHIPIO_PARAM_EX_ID_SET, id);
@@ -86,14 +90,15 @@ static int zxr_mute_pins(struct creative_chip *chip)
 	static const u8 pins[] = { ZXR_ACM_HP_PIN, ZXR_REAR_HP_PIN,
 				   ZXR_FRONT_PIN, ZXR_REAR_SURR_PIN };
 	unsigned int i;
-	int err;
+	int err = 0, ret;
 
 	for (i = 0; i < ARRAY_SIZE(pins); i++) {
-		err = zxr_set_output_pin(chip, pins[i], 0);
-		if (err)
-			return err;
+		ret = zxr_set_output_pin(chip, pins[i], 0);
+		if (!err)
+			err = ret;
 	}
-	return zxr_write(chip, ZXR_FRONT_PIN, AC_VERB_SET_EAPD_BTLENABLE, 0);
+	ret = zxr_write(chip, ZXR_FRONT_PIN, AC_VERB_SET_EAPD_BTLENABLE, 0);
+	return err ?: ret;
 }
 
 /*
@@ -1538,27 +1543,63 @@ static int zxr_setup_output(struct creative_chip *chip, bool speakers)
 #define ZXR_SRC_CLOCK_192	0x83
 #define ZXR_DIRECT_MAX_PAIRS	16
 
-static int zxr_check_idle_queue(struct creative_chip *chip)
+/* The queue can become busy again after the first idle sample.
+ * Confirm idle under the same lock as the reference read. Charge both
+ * samples to one budget and let other replay users run between retries.
+ */
+static int zxr_wait_idle_locked(struct creative_chip *chip, const char *why)
 {
-	int depth;
+	bool idle = false;
+	int depth, remaining = 100;
 
+	lockdep_assert_held(&chip->zxr_mutex);
 	lockdep_assert_held(&chip->replay_mutex);
-	depth = ae9_8051_queue_depth(chip);
-	return depth > 0 ? -ETIMEDOUT : depth;
+	while (remaining--) {
+		depth = ae9_8051_queue_depth(chip);
+		if (depth < 0) {
+			chip->r51_q_unread++;
+			if (!chip->r51_q_failing)
+				dev_warn_ratelimited(chip->dev,
+						     "ZxR: queue unreadable for %s (%d)\n",
+						     why, depth);
+			chip->r51_q_failing = true;
+			return depth;
+		}
+		chip->r51_q_failing = false;
+		if (!depth && idle)
+			return 0;
+		if (idle)
+			dev_warn_ratelimited(chip->dev,
+					     "ZxR: 8051 queue recheck for %s found depth %d\n",
+					     why, depth);
+		idle = !depth;
+		if (!idle && remaining) {
+			mutex_unlock(&chip->replay_mutex);
+			usleep_range(1000, 1500);
+			mutex_lock(&chip->replay_mutex);
+		}
+	}
+	dev_warn_ratelimited(chip->dev,
+			     "ZxR: queue idle unconfirmed for %s, last depth %d\n",
+			     why, depth);
+	return -ETIMEDOUT;
+}
+
+static int zxr_idle_stream_refs_locked(struct creative_chip *chip, u16 address)
+{
+	int err;
+
+	/* A timed-out START may still be queued with the count at zero. */
+	err = zxr_wait_idle_locked(chip, "playback references");
+	return err ?: ae9_8051_xram_byte_locked(chip, address);
 }
 
 static int zxr_idle_stream_refs(struct creative_chip *chip, u16 address)
 {
 	int refs;
 
-	/* A timed-out START may still be queued with the count at zero. */
-	refs = ae9_8051_wait_idle_q(chip, "ZxR playback reference", true);
-	if (refs)
-		return refs;
 	mutex_lock(&chip->replay_mutex);
-	refs = zxr_check_idle_queue(chip);
-	if (!refs)
-		refs = ae9_8051_xram_byte_locked(chip, address);
+	refs = zxr_idle_stream_refs_locked(chip, address);
 	mutex_unlock(&chip->replay_mutex);
 	return refs;
 }
@@ -1568,16 +1609,25 @@ static int zxr_stop_playback_route(struct creative_chip *chip)
 	const u16 address = AE9_XRAM_STREAM_REFS(ZXR_PLAYBACK_STREAM);
 	int refs, err;
 
-	refs = zxr_idle_stream_refs(chip, address);
-	if (refs <= 0)
-		return refs;
-	if (refs != 1)
-		return -EBUSY;
+	/* Serialize the reference check and STOP with other replay users.
+	 * The subsequent XRAM poll takes replay_mutex itself.
+	 */
+	mutex_lock(&chip->replay_mutex);
+	refs = zxr_idle_stream_refs_locked(chip, address);
+	if (refs != 1) {
+		mutex_unlock(&chip->replay_mutex);
+		return refs > 1 ? -EBUSY : refs;
+	}
 	err = zxr_stream(chip, ZXR_PLAYBACK_STREAM, false);
+	mutex_unlock(&chip->replay_mutex);
 	if (err)
 		return err;
 	err = read_poll_timeout(ae9_8051_xram_byte, refs, refs <= 0,
 				1000, 100000, false, chip, address);
+	if (err)
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: stream %#x STOP timed out, last reference count %d\n",
+				     ZXR_PLAYBACK_STREAM, refs);
 	return err ?: refs;
 }
 
@@ -1706,11 +1756,8 @@ static int zxr_direct_copy_routes(struct creative_chip *chip, unsigned int pairs
 	int src, dest, err;
 
 	bitmap_zero(seen, ZXR_ROUTE_WORDS);
-	err = ae9_8051_wait_idle_q(chip, "ZxR Direct router", true);
-	if (err)
-		return err;
 	mutex_lock(&chip->replay_mutex);
-	err = zxr_check_idle_queue(chip);
+	err = zxr_wait_idle_locked(chip, "Direct route copy");
 	if (err)
 		goto out;
 	err = -EIO;
@@ -1781,7 +1828,13 @@ static int zxr_direct_route(struct creative_chip *chip, unsigned int rate)
 		return -EINVAL;
 	}
 	err = zxr_playback_route(chip, 0, cp_rate);
-	return err ?: zxr_direct_copy_routes(chip, pairs, rate == 192000);
+	if (err)
+		return err;
+	err = zxr_direct_copy_routes(chip, pairs, rate == 192000);
+	if (err)
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: Direct route copy failed (%d)\n", err);
+	return err;
 }
 
 static int zxr_processed_route(struct creative_chip *chip)

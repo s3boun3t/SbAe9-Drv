@@ -42,6 +42,16 @@ so):
 - **Direct Mode** ("Direct Mode Switch" on): straight to the DAC at 44.1,
   48, 88.2, 96, 192 and 384 kHz, stereo. 176.4 kHz isn't offered (Windows
   refuses it on the AE-7 too).
+- **Native DSD64** (0.14.2, opt-in): with Direct Mode on, `hw:AE7,0`
+  takes `DSD_U32_BE`, 2 channels at "88200", as the AE-9 does
+  ([USING.md](USING.md#native-dsd64)). Turn it on with SbAe9-SBC v0.30.0's
+  switch (Settings > Device) or `ae7_dsd=1` (as well as `pcm_dsd`, on by
+  default; see [OPTIONS.md](OPTIONS.md)). Tested on one Tsi381 AE-7, on
+  the headphones (the Front jack takes the same path, not tested yet):
+  silence with "Master Playback Switch" off, both sides, "Master Playback Volume" on DSD, a clean stop, Direct Mode off
+  mid-stream, MPD with `dop "no"`. Not tested on an ASMedia AE-7 yet, so
+  it stays opt-in. The DAC unmutes only once the stream runs and the DAC
+  has locked to it. Start at a low volume.
 - **A 6-channel (5.1) stream and "Speaker Config"** (2.0, 2.1, 4.0, 4.1,
   5.1), in DSP mode: front, rear, center and subwoofer each from the
   right jack, checked by ear on a 5.1 speaker set.
@@ -118,7 +128,18 @@ the mic and What U Hear.
   at the next switch to Line-In). But in the only test with a real source
   so far, Line-In recorded near-silence (the source itself is being
   checked): use Microphone mode.
-- **The mic monitor**, **native DSD64**.
+- **Not tested on an AE-7 yet** (0.15, from the AE-5 work; they run on an AE-5
+  Plus with the same code):
+  - **Mic Monitor Playback Switch**: the DSP plays the Line-in / Mic-in
+    jack (Microphone mode) on the output with no delay, the AE-9's monitor.
+    Creative's AE-7 software has no such switch (its "Listen to this
+    device" is Windows' own loop). In Line-In mode it is expected to carry
+    nothing.
+  - **Line Out Virtualization Switch** (Creative's "Apply Headphone
+    Virtualization to Line Out"): with Headphones selected and Direct Mode
+    off, the headphone mix plays on the Front jack and the headphone jack
+    is muted, as Creative's guide says. Its level is the headphones':
+    turn the volume down before switching it on.
 
 ## The ASMedia bridge and the kernel's driver
 
@@ -356,7 +377,10 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
   `iommu=pt` seemed to make it rarer but didn't stop it, so it isn't a fix.
   The cause is under investigation. Reported by
   [craciunoiuc](https://github.com/craciunoiuc). If it happens to you,
-  `ae9-full-dump --report` while it's frozen helps.
+  `ae9-full-dump --report` while it's frozen helps. 0.15 cuts every DMA
+  descriptor at 4 KiB, as Windows and the kernel's own driver do for this
+  chip: a likely cause, not yet proven. If it still freezes on 0.15,
+  please report it.
 - **Line-In mode isn't working yet:** with "Multipurpose Input Select" on
   Line-In, a test with music playing into the jack recorded near-silence.
   The jack works as a mic input (Microphone, the default).
