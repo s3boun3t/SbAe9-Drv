@@ -18,6 +18,11 @@ opt-in (tested on two AE-5 Plus cards).
   access during suspension and removal.
 - Package the ZxR desktop profiles and short labels, add analog 5.1,
   and support compressed dependencies in the initramfs-tools addon.
+- Confirm that the 8051 queue is idle twice before reading playback
+  references or copying Direct routes. Keep the replay lock through
+  Direct STOP and add playback preparation and start diagnostics.
+- Expose RCA and ACM headphones as separate Direct Stereo ports with
+  a shared software volume.
 
 ## 0.15.0 (2026-12-22)
 The Sound BlasterX AE-5 and AE-5 Plus (experimental, opt-in), Mic Monitor

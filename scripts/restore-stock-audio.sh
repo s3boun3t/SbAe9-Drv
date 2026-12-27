@@ -108,6 +108,7 @@ FILES=(
     /usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-zxr-output.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
+    /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct-acm.conf
     /etc/wireplumber/wireplumber.conf.d/61-zxr-names.conf
     /usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf
     # the AE-7 test kits' files

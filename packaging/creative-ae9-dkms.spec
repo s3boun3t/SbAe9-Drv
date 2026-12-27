@@ -80,7 +80,7 @@ install -D -m 644 config/01-zxr-override.rules %{buildroot}/usr/lib/udev/rules.d
 install -D -m 755 scripts/zxr-early-probe.sh %{buildroot}/usr/lib/udev/zxr-handover
 install -D -m 644 config/creative-zxr.conf %{buildroot}/usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
 install -d %{buildroot}/usr/share/alsa-card-profile/mixer/paths
-install -m 644 config/creative-zxr-output.conf config/creative-zxr-direct.conf %{buildroot}/usr/share/alsa-card-profile/mixer/paths/
+install -m 644 config/creative-zxr-output.conf config/creative-zxr-direct.conf config/creative-zxr-direct-acm.conf %{buildroot}/usr/share/alsa-card-profile/mixer/paths/
 install -D -m 644 config/61-zxr-names.conf %{buildroot}/usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf
 install -D -m 644 config/ae7/00-ae7-override.rules %{buildroot}/usr/share/creative-ae9/ae7/00-ae7-override.rules
 install -D -m 644 config/ae7/ae7-override.conf %{buildroot}/usr/share/creative-ae9/ae7/ae7-override.conf
@@ -165,6 +165,7 @@ udevadm control --reload >/dev/null 2>&1 || :
 %dir /usr/share/alsa-card-profile/mixer/paths
 /usr/share/alsa-card-profile/mixer/paths/creative-zxr-output.conf
 /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
+/usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct-acm.conf
 %dir /usr/share/wireplumber
 %dir /usr/share/wireplumber/wireplumber.conf.d
 /usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf

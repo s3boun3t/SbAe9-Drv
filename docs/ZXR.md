@@ -70,7 +70,7 @@ The packages install the ZxR PipeWire profile and short labels. For a
 source installation, `config/89-zxr-pipewire.rules` selects
 `config/creative-zxr.conf` when the ZxR is bound to this driver. Install
 the rule under the distribution's udev rules directory, the profile
-under the ALSA card profile `mixer/profile-sets` directory and the two
+under the ALSA card profile `mixer/profile-sets` directory and the three
 `creative-zxr-*.conf` paths under `mixer/paths`. With WirePlumber 0.5 or
 later, install `config/61-zxr-names.conf` under `wireplumber.conf.d`.
 Use the analog 5.1 profile with the speaker route in DSP mode.
@@ -117,6 +117,12 @@ until the output is selected and prepare is repeated. A Direct stream
 invalidated when changing to DSP above 96 kHz requires new hw_params or
 close. The ACM Gain Applied control reports the last confirmed relay
 state (Unknown, Low, or High), independently of the stored gain request.
+
+The `direct-stereo` mapping exposes RCA and ACM headphones as two ports
+on PCM 1. RCA has the higher priority. The two paths select `Direct Stereo`
+and set `Direct Output` to `Speakers` or `Headphones`. Check the shared
+software level before switching. A restored port or level can override
+the default. Verify both ports and the active route on the target system.
 
 The optional DBpro input profiles can be selected independently of the
 other DBpro devices. Profile probing and saved volume restoration still
