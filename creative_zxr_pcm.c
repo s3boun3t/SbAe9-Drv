@@ -78,6 +78,7 @@ static const struct snd_pcm_hardware zxr_pcm_hardware = {
 
 static bool zxr_optical_available(struct creative_chip *chip);
 static int zxr_optical_setup(struct creative_chip *chip);
+static int zxr_optical_clear_locked(struct creative_chip *chip);
 
 static enum zxr_pcm_path zxr_pcm_path(struct snd_pcm_substream *substream)
 {
@@ -624,6 +625,22 @@ static void zxr_mirror_refresh(struct creative_chip *chip)
 		dev_warn_ratelimited(chip->dev, "ZxR: optical mirror unavailable (%d)\n", err);
 }
 
+/* The trigger runs under the ALSA stream lock. Once DMA is fenced, use
+ * the sleepable cleanup path to blank the output before changing mode.
+ */
+static int zxr_optical_idle(struct creative_chip *chip)
+{
+	int err;
+
+	lockdep_assert_held(&chip->zxr_mutex);
+	mutex_lock(&chip->spdif_mutex);
+	err = zxr_optical_clear_locked(chip);
+	if (err)
+		chip->zxr_optical_retry_blocked = true;
+	mutex_unlock(&chip->spdif_mutex);
+	return err;
+}
+
 static int zxr_pcm_hw_free(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
@@ -647,7 +664,12 @@ static int zxr_pcm_hw_free(struct snd_pcm_substream *substream)
 		    (path != ZXR_PCM_MIC || !chip->zxr_mic_needs_setup))
 			err = zxr_adc_verb(chip, path, AC_VERB_SET_CHANNEL_STREAMID, 0);
 	}
-	if (path == ZXR_PCM_OPTICAL) {
+	if (path == ZXR_PCM_OPTICAL && !err && chip->zxr_optical_nonaudio &&
+	    !zxr_pcm_ready(chip, path)) {
+		err = zxr_optical_idle(chip);
+		if (!err && chip->spdif_mirror)
+			zxr_mirror_refresh(chip);
+	} else if (path == ZXR_PCM_OPTICAL) {
 		mutex_lock(&chip->spdif_mutex);
 		chip->zxr_optical_nonaudio = false;
 		if (!err && !zxr_pcm_ready(chip, path)) {
@@ -732,6 +754,11 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	if (err)
 		goto out;
 	if (path == ZXR_PCM_OPTICAL) {
+		if (chip->zxr_optical_nonaudio && !zxr_pcm_ready(chip, path)) {
+			err = zxr_optical_idle(chip);
+			if (err)
+				goto out;
+		}
 		/* An explicit prepare permits one bounded recovery attempt. */
 		chip->zxr_optical_retry_blocked = false;
 		err = zxr_optical_setup(chip);
@@ -882,6 +909,9 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 			dev_warn_ratelimited(chip->dev, "ZxR: SD %#x STOP unconfirmed\n", base);
 			return -EIO;
 		}
+		if (path == ZXR_PCM_OPTICAL)
+			dev_dbg(chip->dev, "ZxR: optical PCM %u STOP cmd %d\n",
+				substream->pcm->device, cmd);
 		return 0;
 	default:
 		return -EINVAL;
@@ -1109,9 +1139,15 @@ int creative_zxr_pcm_init(struct creative_chip *chip)
 static int zxr_optical_clear_locked(struct creative_chip *chip)
 {
 	int pin_err, detach_err, mode_err;
+	u8 mode = AE9_SPDIF_DIG1_PCM;
 
 	lockdep_assert_held(&chip->zxr_mutex);
 	lockdep_assert_held(&chip->spdif_mutex);
+	/* Never advertise the tail of an encoded stream as PCM. Leave
+	 * DigEn clear until the next setup establishes a fresh binding.
+	 */
+	if (chip->zxr_optical_nonaudio)
+		mode = (AE9_SPDIF_DIG1_PCM | AE9_SPDIF_DIG1_NONAUDIO) & ~1;
 	WRITE_ONCE(chip->zxr_optical_ready, false);
 	zxr_pcm_format(chip, ZXR_PCM_OPTICAL, 0);
 	chip->zxr_optical_nonaudio = false;
@@ -1127,7 +1163,9 @@ static int zxr_optical_clear_locked(struct creative_chip *chip)
 	/* A command can take effect even if its response was lost. */
 	pin_err = ae9_spdif_verb(chip, ZXR_OPTICAL_PIN, AC_VERB_SET_PIN_WIDGET_CONTROL, 0);
 	detach_err = ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, AC_VERB_SET_CHANNEL_STREAMID, 0);
-	mode_err = ae9_spdif_out_verb(chip, AC_VERB_SET_DIGI_CONVERT_1, AE9_SPDIF_DIG1_PCM);
+	mode_err = ae9_spdif_out_verb(chip, AC_VERB_SET_DIGI_CONVERT_1, mode);
+	dev_dbg(chip->dev, "ZxR: optical clear pin %d detach %d mode %#x result %d\n",
+		pin_err, detach_err, mode, mode_err);
 	if (!pin_err && !detach_err && !mode_err)
 		chip->zxr_optical_touched = false;
 	return pin_err ?: detach_err ?: mode_err;

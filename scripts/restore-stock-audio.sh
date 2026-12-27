@@ -108,6 +108,7 @@ FILES=(
     /etc/udev/rules.d/89-zxr-pipewire.rules
     /usr/lib/udev/zxr-handover
     /usr/share/alsa-card-profile/mixer/profile-sets/creative-zxr.conf
+    /etc/alsa/conf.d/90-zxr-iec958.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-zxr-output.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct.conf
     /usr/share/alsa-card-profile/mixer/paths/creative-zxr-direct-acm.conf

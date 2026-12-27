@@ -71,7 +71,9 @@ source installation, `config/89-zxr-pipewire.rules` selects
 `config/creative-zxr.conf` when the ZxR is bound to this driver. Install
 the rule under the distribution's udev rules directory, the profile
 under the ALSA card profile `mixer/profile-sets` directory and the three
-`creative-zxr-*.conf` paths under `mixer/paths`. With WirePlumber 0.5 or
+`creative-zxr-*.conf` paths under `mixer/paths`. Install
+`config/90-zxr-iec958.conf` under `/etc/alsa/conf.d` before using the
+optical profile. With WirePlumber 0.5 or
 later, install `config/61-zxr-names.conf` under `wireplumber.conf.d`.
 Use the analog 5.1 profile with the speaker route in DSP mode.
 
@@ -93,6 +95,21 @@ capture use the position correction without the microphone blank.
 | 4 | DBpro optical PCM output, if present and a separate output descriptor is free |
 | 5 | DBpro encoded passthrough (S16_LE) sharing PCM 4's DMA |
 | 6 | DBpro rear RCA input, if present and a fourth input descriptor exists |
+
+For a receiver that supports Dolby Digital and DTS, select the profile
+with Optical Output and choose the ZxR optical sink in the player. Enable
+S/PDIF passthrough for the supported codecs. WirePlumber advertises PCM,
+AC-3 and DTS on that sink. PipeWire uses the `iec958_zxr` ALSA alias,
+which selects PCM 4 for stereo and PCM 5 for encoded streams. The two
+devices share one DMA channel. Stop playback before testing another path.
+
+On release or re-prepare of PCM 5, the driver disables the optical pin
+and converter after stopping DMA. The next prepare sets up the output
+again. The WirePlumber rule sets `node.pause-on-idle = true` on the ZxR
+optical output. This stops playback when the sink goes idle, avoiding
+repeated underruns while waiting for suspension. With Plex playing AC-3
+on Logitech Z906 speakers, playback paused silently and resumed with
+Dolby Digital decoding. DTS pause and resume still need receiver testing.
 
 Use `ae9-optical-passthrough FILE hw:ZxR,4` with a connected receiver and
 an identified DBpro. The explicit device selects the same IEC958 control
