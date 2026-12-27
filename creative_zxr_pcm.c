@@ -693,10 +693,13 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 			runtime->rate);
 	dma_addr_t bdl_dma;
 	__le32 *bdl;
+	ktime_t start;
 	int entries, err;
 
-	if (path == ZXR_PCM_PLAYBACK)
+	if (path == ZXR_PCM_PLAYBACK) {
+		start = ktime_get();
 		cancel_delayed_work_sync(&chip->spk_follow_work);
+	}
 	mutex_lock(&chip->zxr_mutex);
 	zxr_pcm_format(chip, path, 0);
 	err = zxr_card_ready(chip);
@@ -821,6 +824,12 @@ static int zxr_pcm_prepare(struct snd_pcm_substream *substream)
 	if (!err && chip->zxr_reneg_runtime == runtime)
 		chip->zxr_reneg_runtime = NULL;
 out:
+	if (path == ZXR_PCM_PLAYBACK)
+		dev_dbg(chip->dev,
+			"ZxR: PCM %u PREPARE result %d, output %u, rate %u, channels %u, ALSA format %d, HDA format %#x, tag %u, configured %#x, %lld us\n",
+			substream->pcm->device, err, chip->zxr_output,
+			runtime->rate, runtime->channels, runtime->format, format,
+			tag, chip->pb_format, ktime_us_delta(ktime_get(), start));
 	mutex_unlock(&chip->zxr_mutex);
 	return err;
 }
@@ -832,14 +841,16 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 	unsigned int base = zxr_pcm_base(chip, path);
 	u16 *configured = zxr_pcm_configured(chip, path);
 	unsigned long flags;
+	u16 format;
 	int err;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		spin_lock_irqsave(&chip->zxr_start_lock, flags);
 		err = zxr_pcm_ready(chip, path);
+		format = READ_ONCE(*configured);
 		if (!err) {
-			if (READ_ONCE(*configured) &&
+			if (format &&
 			    (path != ZXR_PCM_PLAYBACK ||
 			     (chip->zxr_output_valid &&
 			      zxr_playback_mode_matches(chip, substream->pcm->device))) &&
@@ -859,6 +870,10 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 			}
 		}
 		spin_unlock_irqrestore(&chip->zxr_start_lock, flags);
+		if (path == ZXR_PCM_PLAYBACK)
+			dev_dbg(chip->dev,
+				"ZxR: PCM %u START result %d, configured %#x\n",
+				substream->pcm->device, err, format);
 		return err;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:

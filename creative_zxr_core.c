@@ -789,6 +789,7 @@ int creative_zxr_bind_playback(struct creative_chip *chip, u16 format,
 {
 	bool direct = chip->zxr_output == ZXR_DIRECT;
 	u8 nid = direct ? ZXR_DIRECT_DAC : ZXR_DAC;
+	const char *phase = "mute output";
 	u32 binding;
 	int err;
 
@@ -808,44 +809,65 @@ int creative_zxr_bind_playback(struct creative_chip *chip, u16 format,
 	if (direct)
 		chip->zxr_direct_cleanup = true;
 	err = direct ? zxr_set_output_pin(chip, zxr_direct_pin(chip), 0) : 0;
-	if (direct)
-		err = err ?: zxr_wake_node(chip, nid, NULL);
+	if (direct && !err) {
+		phase = "wake DAC";
+		err = zxr_wake_node(chip, nid, NULL);
+	}
 	/* The converter's SDnFMT carries the host channel count. Leave DSP
 	 * stream 0x14 at two channels: on the ZxR it is the DAC0 front L/R
 	 * stream (upstream sbz_connect_streams() always programs 2). The
 	 * firmware feeds the host's 6 channels to the DSP through stream
 	 * 0x05, and the processed DSP output (stream 0x0c) is already six.
 	 */
-	err = err ?: zxr_write(chip, nid, AC_VERB_SET_STREAM_FORMAT, format);
-	if (direct) {
-		err = err ?: zxr_write(chip, nid, AC_VERB_SET_DIGI_CONVERT_1, 0x15);
+	if (!err) {
+		phase = "set format";
+		err = zxr_write(chip, nid, AC_VERB_SET_STREAM_FORMAT, format);
+	}
+	if (direct && !err) {
+		phase = "configure DAC";
+		err = zxr_write(chip, nid, AC_VERB_SET_DIGI_CONVERT_1, 0x15);
 		err = err ?: zxr_write(chip, nid, AC_VERB_SET_DIGI_CONVERT_2, 0x12);
 		err = err ?: zxr_write(chip, nid, AC_VERB_SET_DIGI_CONVERT_3, 0x80);
 		/* Windows clears the CA0132 decode-loop flag for this PCM. */
 		err = err ?: zxr_chip_verb(chip, VENDOR_CHIPIO_FLAG_SET, ZXR_DECODE_LOOP);
-		err = err ?: zxr_stop_playback_route(chip);
-		err = err ?: zxr_direct_clock(chip, rate == 192000);
+	}
+	if (direct && !err) {
+		phase = "stop old route";
+		err = zxr_stop_playback_route(chip);
+	}
+	if (direct && !err) {
+		phase = "set clock";
+		err = zxr_direct_clock(chip, rate == 192000);
 	}
 	if (!err) {
+		phase = "set tag";
 		/* A timeout can leave the tag programmed. Keep the NID for cleanup. */
 		chip->zxr_playback_nid = nid;
 		err = zxr_write(chip, nid, AC_VERB_SET_CHANNEL_STREAMID, tag << 4);
 	}
-	if (direct) {
-		err = err ?: zxr_read(chip, ZXR_MAIN_CAD, nid, AC_VERB_GET_CONV, 0, &binding);
+	if (direct && !err) {
+		phase = "verify tag";
+		err = zxr_read(chip, ZXR_MAIN_CAD, nid, AC_VERB_GET_CONV, 0, &binding);
 		if (!err && binding != (u32)tag << 4)
 			err = -EIO;
-		err = err ?: zxr_direct_route(chip, rate);
-		err = err ?: (chip->zxr_direct_hp ?
-			      zxr_enable_acm_hp_pins(chip, true) :
-			      zxr_enable_rca_pins(chip, true));
-		if (err) {
-			int detach = creative_zxr_unbind_playback(chip);
+	}
+	if (direct && !err) {
+		phase = "build route";
+		err = zxr_direct_route(chip, rate);
+	}
+	if (direct && !err) {
+		phase = "enable output";
+		err = chip->zxr_direct_hp ? zxr_enable_acm_hp_pins(chip, true) :
+					   zxr_enable_rca_pins(chip, true);
+	}
+	if (direct && err) {
+		int cleanup = creative_zxr_unbind_playback(chip);
 
-			dev_warn_ratelimited(chip->dev,
-					     "ZxR: Direct prepare failed (%d), cleanup %d\n",
-					     err, detach);
-		}
+		dev_warn_ratelimited(chip->dev,
+				     "ZxR: Direct prepare failed (%d), cleanup %d, phase %s, %s, tag %u, format %#x, rate %u\n",
+				     err, cleanup, phase,
+				     chip->zxr_direct_hp ? "ACM" : "RCA",
+				     tag, format, rate);
 	}
 	return err;
 }
