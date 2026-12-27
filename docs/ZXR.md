@@ -10,10 +10,10 @@ options.
 
 ## Source build and boot
 
-The review candidate uses module version `0.15.0-zxr5`. RPM specs expect
-the local archive `SbAe9-Drv-0.15.0-zxr5.tar.gz` with that directory
+The review candidate uses module version `0.15.1-zxr1`. RPM specs expect
+the local archive `SbAe9-Drv-0.15.1-zxr1.tar.gz` with that directory
 prefix, generated from the exact integration commit. Its RPM version
-`0.15.0~zxr5` and Debian version `0.15.0~zxr5` sort before the upstream
+`0.15.1~zxr1` and Debian version `0.15.1~zxr1` sort before the upstream
 release; the DKMS module version follows the C definition. RPM builds
 need verification on the target distributions. The temporary boot addon
 is the procedure for qualification.
@@ -79,12 +79,16 @@ Use the analog 5.1 profile with the speaker route in DSP mode.
 
 ## PCM and capture
 
-The ZxR uses the common 0.15.0 BDL builder: all entries end at 4 KiB bus
+The ZxR uses the common BDL builder: all entries end at 4 KiB bus
 address boundaries or period ends. The previously advertised period and
 buffer ranges remain. Capture uses the common LPIB correction; the first
-3 ms of each new microphone recording are cleared before ALSA receives
-them. This also handles the ZxR's S16_LE format. What U Hear and DBpro
-capture use the position correction without the microphone blank.
+5 ms of new microphone and What U Hear recordings are cleared before
+ALSA receives them, including with S16_LE and short capture rings.
+DBpro captures use position correction without this initial blank.
+The Direct start changes for the AE series do not apply to the ZxR.
+PCM 1 uses the ZxR clock and GPIO 4 for the 192 kHz range. Check
+the start of each track at 44.1, 48, 88.2, 96 and 192 kHz both at
+the same rate and after switching rates.
 
 | PCM device | Path |
 | --- | --- |
@@ -111,7 +115,7 @@ repeated underruns while waiting for suspension. With Plex playing AC-3
 on Logitech Z906 speakers, playback paused silently and resumed with
 Dolby Digital decoding. DTS pause and resume still need receiver testing.
 
-Use `ae9-optical-passthrough FILE hw:ZxR,4` with a connected receiver and
+Use `ae-optical-passthrough FILE hw:ZxR,4` with a connected receiver and
 an identified DBpro. The explicit device selects the same IEC958 control
 used by the AE-series tool. PCM 5 also supports raw IEC61937. The optical
 mirror uses the shared binding mechanism for stereo through 96 kHz when

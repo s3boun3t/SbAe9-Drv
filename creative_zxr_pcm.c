@@ -886,7 +886,10 @@ static int zxr_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 					ae9_cap_pos_reset(&chip->cap_pos);
 					chip->cap_pos.blank = AE9_CAP_BLANK_ON;
 				} else if (path == ZXR_PCM_WUH) {
-					ae9_cap_pos_reset(&chip->xcap[AE9_XCAP_WUH].pos);
+					struct ae9_cap_pos *cp = &chip->xcap[AE9_XCAP_WUH].pos;
+
+					ae9_cap_pos_reset(cp);
+					cp->blank = AE9_CAP_BLANK_ON;
 				}
 				err = creative_ae9_stream_start(chip, base);
 				if (!err && (path == ZXR_PCM_PLAYBACK || path == ZXR_PCM_OPTICAL))
@@ -927,11 +930,14 @@ static snd_pcm_uframes_t zxr_pcm_pointer(struct snd_pcm_substream *substream)
 	if (creative_ae9_dead(chip))
 		return SNDRV_PCM_POS_XRUN;
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		struct ae9_cap_pos *cp = &chip->xcap[AE9_XCAP_WUH].pos;
+
 		if (zxr_pcm_path(substream) == ZXR_PCM_MIC)
 			return creative_ae9_cap_pointer(substream);
-		return ae9_cap_pos(&chip->xcap[AE9_XCAP_WUH].pos,
-				   substream->runtime,
-				   readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+		pos = ae9_cap_pos(cp, substream->runtime,
+				  readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+		ae9_cap_blank(cp, substream->runtime, pos);
+		return pos;
 	}
 	pos = creative_hda_readl(chip, base + AZX_REG_SD_LPIB);
 	if (pos >= snd_pcm_lib_buffer_bytes(substream))

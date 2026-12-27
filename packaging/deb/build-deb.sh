@@ -3,7 +3,7 @@
 # Copyright (c) 2026 3xHelix
 # Build creative-ae9-dkms_<version>_all.deb (Debian, Ubuntu, Mint, Pop!_OS ...):
 # the driver source for DKMS plus the boot setup, PipeWire profiles and tools,
-# laid out like the Fedora and Arch packages. No firmware: ae9-get-firmware
+# laid out like the Fedora and Arch packages. No firmware: ae-get-firmware
 # installs it from Creative's installer after the package.
 #
 #   packaging/deb/build-deb.sh [source dir or SbAe9-Drv-<ver>.tar.gz] [out dir]
@@ -48,7 +48,7 @@ install -Dm644 "$SRC/config/ae9-modules-load.conf" "$R/usr/lib/modules-load.d/cr
 install -Dm644 "$SRC/config/89-ae9-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae9-pipewire.rules"
 install -Dm644 "$SRC/config/creative-ae9.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae9.conf"
 # the Sound Blaster AE-7 (experimental): its profile set, active for an AE-7
-# this driver runs; the opt-in pair inactive until ae9-ae7-enable
+# this driver runs; the opt-in pair inactive until ae-ae7-enable
 install -Dm644 "$SRC/config/89-ae7-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae7-pipewire.rules"
 install -Dm644 "$SRC/config/creative-ae7.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf"
 # the Sound BlasterX AE-5 / AE-5 Plus (experimental, 0.15): its profile set,
@@ -66,7 +66,7 @@ install -m 644 "$SRC"/config/creative-zxr-{output,direct,direct-acm}.conf "$R/us
 install -Dm644 "$SRC/config/61-zxr-names.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/61-zxr-names.conf"
 install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$R/usr/share/creative-ae9/ae7/00-ae7-override.rules"
 install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$R/usr/share/creative-ae9/ae7/ae7-override.conf"
-# the AE-5's opt-in pair (experimental, 0.15), inactive until ae9-ae5-enable
+# the AE-5's opt-in pair (experimental, 0.15), inactive until ae-ae5-enable
 install -Dm644 "$SRC/config/ae5/00-ae5-override.rules" "$R/usr/share/creative-ae9/ae5/00-ae5-override.rules"
 install -Dm644 "$SRC/config/ae5/ae5-override.conf" "$R/usr/share/creative-ae9/ae5/ae5-override.conf"
 install -Dm644 "$SRC/config/50-ae9-safe-volume.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf"
@@ -74,15 +74,19 @@ install -Dm644 "$SRC/config/50-ae9-safe-volume.conf" "$R/usr/share/wireplumber/w
 # warns about a .lua: the postinst links it into main.lua.d for 0.4 only
 install -Dm644 "$SRC/config/51-ae9-safe-volume.lua" "$R/usr/share/creative-ae9/wireplumber-0.4/51-ae9-safe-volume.lua"
 # tools
-install -Dm755 "$SRC/scripts/ae9-get-firmware.sh" "$R/usr/bin/ae9-get-firmware"
-install -Dm755 "$SRC/scripts/ae9-full-dump.sh" "$R/usr/bin/ae9-full-dump"
+install -Dm755 "$SRC/scripts/ae-get-firmware.sh" "$R/usr/bin/ae-get-firmware"
+install -Dm755 "$SRC/scripts/ae-full-dump.sh" "$R/usr/bin/ae-full-dump"
 install -Dm755 "$SRC/scripts/ae9-dsp-snapshot.sh" "$R/usr/bin/ae9-dsp-snapshot"
 install -Dm755 "$SRC/scripts/ae9-read-stress.sh" "$R/usr/bin/ae9-read-stress"
-install -Dm755 "$SRC/scripts/ae9-optical-passthrough" "$R/usr/bin/ae9-optical-passthrough"
-install -Dm755 "$SRC/scripts/ae9-reload.sh" "$R/usr/bin/ae9-reload"
-install -Dm755 "$SRC/scripts/ae9-hp-profile" "$R/usr/bin/ae9-hp-profile"
-install -Dm755 "$SRC/scripts/ae9-ae7-enable" "$R/usr/bin/ae9-ae7-enable"
-install -Dm755 "$SRC/scripts/ae9-ae5-enable" "$R/usr/bin/ae9-ae5-enable"
+install -Dm755 "$SRC/scripts/ae-optical-passthrough" "$R/usr/bin/ae-optical-passthrough"
+install -Dm755 "$SRC/scripts/ae-reload.sh" "$R/usr/bin/ae-reload"
+install -Dm755 "$SRC/scripts/ae-hp-profile" "$R/usr/bin/ae-hp-profile"
+install -Dm755 "$SRC/scripts/ae-ae7-enable" "$R/usr/bin/ae-ae7-enable"
+install -Dm755 "$SRC/scripts/ae-ae5-enable" "$R/usr/bin/ae-ae5-enable"
+# the old ae9-* names (before 0.15.1) as links, for 0.15.1 only
+for n in get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable; do
+	ln -s "ae-$n" "$R/usr/bin/ae9-$n"
+done
 install -d "$R/usr/share/creative-ae9/zxr"
 install -m 755 "$SRC"/scripts/zxr-{initramfs-addon,early-probe}.sh "$R/usr/share/creative-ae9/zxr/"
 install -d "$R/usr/share/creative-ae9/examples"
@@ -120,7 +124,7 @@ License: GPL-2.0-or-later
  On Debian systems the full text is in /usr/share/common-licenses/GPL-2.
 
 Comment: The DSP firmware and the headphone profiles are Creative's and are
- not part of this package; ae9-get-firmware extracts them from Creative's
+ not part of this package; ae-get-firmware extracts them from Creative's
  installer on the user's machine.
 EOF
 
@@ -143,11 +147,11 @@ Description: Creative Sound Blaster AE-9 driver (DKMS)
  to 384 kHz, 5.1, SBX/DSP effects and EQ, speaker setup, headphone profiles,
  recording, optical in and out, What U Hear and the ACM head unit. Both card
  versions (IDT and ASMedia bridge). Sound Blaster AE-7 support
- (experimental, opt-in: ae9-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
- support (experimental, opt-in: ae9-ae5-enable).
+ (experimental, opt-in: ae-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
+ support (experimental, opt-in: ae-ae5-enable).
  .
  DKMS builds the module for every installed kernel with headers. The DSP
- firmware is Creative's and not included: run ae9-get-firmware with
+ firmware is Creative's and not included: run ae-get-firmware with
  Creative's AE-9 installer after installing, then power the PC fully off.
 EOF
 cat > "$R/DEBIAN/postinst" <<EOF
@@ -181,11 +185,11 @@ if [ "\$1" = configure ]; then
 		dkms install -m $MOD -v $VER -k "\$k" || echo "$PKG: DKMS build for \$k failed (see above)" >&2
 	done
 	udevadm control --reload >/dev/null 2>&1 || true
-	if ! ae9-get-firmware --check >/dev/null 2>&1; then
+	if ! ae-get-firmware --check >/dev/null 2>&1; then
 		cat <<'MSG'
 creative-ae9: the DSP firmware isn't included (it's Creative's). Install it, and
 the headphone profiles, from Creative's AE-9 installer (needs innoextract):
-  sudo ae9-get-firmware AECMDMasterInstaller_3.4.92.00.exe
+  sudo ae-get-firmware AECMDMasterInstaller_3.4.92.00.exe
 (or point it at CtxHda.sys), then power the PC fully off (PSU off) and on.
 MSG
 	fi
@@ -202,14 +206,14 @@ esac
 # removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
 # behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
 # visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
-# The /etc files are ae9-ae7-enable's, not the package's: the park files
+# The /etc files are ae-ae7-enable's, not the package's: the park files
 # stay after removal and purge.
 if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
-	/usr/bin/ae9-ae7-enable --disable || true
+	/usr/bin/ae-ae7-enable --disable || true
 fi
 # the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
 if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
-	/usr/bin/ae9-ae5-enable --disable || true
+	/usr/bin/ae-ae5-enable --disable || true
 fi
 exit 0
 EOF

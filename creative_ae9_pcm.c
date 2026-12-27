@@ -2606,7 +2606,7 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 	if (!chip->pcm_start_sent || chip->pcm_start_rate != runtime->rate ||
 	    chip->pcm_start_fmt != format || chip->pcm_start_dsd) {
 		creative_ae9_playback_seq(chip, true, runtime->rate, format);
-		if (chip->mic_level != 99)
+		if (AE9_CAP_LEVEL(chip) != 99)
 			creative_ae9_mic_level_apply(chip);
 		chip->pcm_start_sent = 1;
 		chip->pcm_start_rate = runtime->rate;
@@ -3442,34 +3442,44 @@ static snd_pcm_uframes_t ae9_cap_pos(struct ae9_cap_pos *cp, struct snd_pcm_runt
 }
 
 /*
- * The mic's recording start: its first AE9_CAP_BLANK() frames (3 ms) are
- * cleared in RAM before the position hands them out.
+ * The recording start of the DSP's outputs, the mic and What U Hear: the
+ * first AE9_CAP_BLANK() frames (5 ms) are cleared in RAM before the
+ * position hands them out.
  *
  * Every new mic recording (input stream 0, the DSP's output) begins with
  * ~0.8 ms of zeros, then ~1.5 ms of the PREVIOUS recording's last audio,
- * zeros again, and live input from 2.9 ms on (frame 277 at 96 kHz, 139 at
- * 48 kHz): frame for frame the same on the AE-9 and the AE-5, at both
- * rates, with any buffer size. The DSP's mic path sends it again (after a
- * DSP load, DSP junk instead), and this start's DMA writes it: ALSA clears
- * the buffer at hw_params, and the rear RCA input (no DSP, the same
- * position code) has none of it. At the old take's level (0.83 FS seen) it
- * is a click, and the end of whatever the last program recorded opens the
- * next one. Desk analysis 2026-12-21 of the 0.15 card takes (desk5
- * capstart); not new in 0.15. The AE-7's Line-In (ADC 0x08, the same
- * stream and pointer) gets the blank too: 3 ms, harmless.
+ * zeros again, and live input from 2.9 ms (96 kHz: tail 74-217, live from
+ * frame 277; 48 kHz: tail ~36-108, live by ~139): frame for frame the
+ * same on the AE-9 and the AE-5, with any buffer size. The firmware ends
+ * the mic graph with a 1.5 ms delay line (DSP module 0x40, 144 samples at
+ * the DSP's 96 kHz) that nothing clears, and no host message reaches it;
+ * Windows sends nothing more at a start or stop either (desk6 mic-flush).
+ * After a DSP load, DSP junk instead. This start's DMA writes it: ALSA
+ * clears the buffer at hw_params. At the old take's level (0.83 FS seen)
+ * it is a click, and the end of whatever the last program recorded opens
+ * the next one. Not new in 0.15. The AE-7's Line-In (ADC 0x08, the same
+ * stream and pointer) gets the blank too: 5 ms, harmless.
+ *
+ * What U Hear (codec 1 ADC 0x0a, the DSP's mix output; extra capture
+ * AE9_XCAP_WUH on all three cards) has the same: tail 67-138, live from
+ * frame 139 at 48 kHz, at the previous What U Hear take's level (AE-9 and
+ * AE-5 card takes after one that ended on audio; 0.15.1). Only that extra
+ * capture's trigger arms it: the rear RCA input and optical in don't go
+ * through the DSP and record from frame 0, so theirs is never armed.
  *
  * Frames below the position are in RAM (ae9_cap_pos()), and a program sees
  * them only once the pointer returns it: each call clears from where the
  * last one stopped up to the position, and the blank ends when it reaches
  * AE9_CAP_BLANK(). Only the trigger start arms it (a pause's release or a
  * resume goes on where it was). Count frames across buffer wraps: a small
- * capture ring may turn several times during the first 3 ms. Never clear
+ * capture ring may turn several times during the first 5 ms. Never clear
  * beyond the position confirmed in RAM by ae9_cap_pos(). Zero is silence
  * for both supported integer sample containers.
+ * A delayed DSP tail can extend past 3 ms on the AE-9 and AE-5.
  */
-#define AE9_CAP_BLANK(rate)	DIV_ROUND_UP((rate) * 3, 1000)
+#define AE9_CAP_BLANK(rate)	DIV_ROUND_UP((rate) * 5, 1000)
 
-static void ae9_cap_blank(struct ae9_cap_pos *cp, struct snd_pcm_runtime *rt, u32 p)
+static inline void ae9_cap_blank(struct ae9_cap_pos *cp, struct snd_pcm_runtime *rt, u32 p)
 {
 	u32 done = cp->blank & ~AE9_CAP_BLANK_ON;
 	u32 buf = rt->buffer_size;
@@ -4234,8 +4244,11 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 				return err;
 			}
 		}
-		if (cmd == SNDRV_PCM_TRIGGER_START)
+		if (cmd == SNDRV_PCM_TRIGGER_START) {
 			ae9_cap_pos_reset(&st->pos);
+			/* ae9_cap_blank(): What U Hear only (the DSP's output) */
+			st->pos.blank = i == AE9_XCAP_WUH ? AE9_CAP_BLANK_ON : 0;
+		}
 		if (sil) {
 			st->sil_t0 = ktime_get();
 			st->sil_running = true;
@@ -4380,6 +4393,7 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 	const struct ae9_xcap *x = ae9_xcap_desc(chip, i);
 	unsigned int base = x->base;
 	struct ae9_xcap_state *st = &chip->xcap[i];
+	u32 p;
 
 	if (x->signal_pin && st->no_signal) {
 		/* from elapsed time, not whole periods: PipeWire's timer
@@ -4391,8 +4405,10 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 		return do_div(frames, substream->runtime->buffer_size);
 	}
 
-	return ae9_cap_pos(&st->pos, substream->runtime,
-			   readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+	p = ae9_cap_pos(&st->pos, substream->runtime,
+			readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+	ae9_cap_blank(&st->pos, substream->runtime, p);	/* armed for What U Hear only */
+	return p;
 }
 
 static const struct snd_pcm_ops creative_ae9_xcap_ops = {
@@ -4511,11 +4527,25 @@ void creative_ae9_pcm_fifo_show(struct seq_file *m, struct creative_chip *chip)
 	seq_putc(m, '\n');
 }
 
+#ifdef AE9_TEST
+/*
+ * The readahead file is in test builds only (make AE9_TEST=1): this
+ * controller keeps making DMA position writes for a moment after the
+ * position buffer's enable bit goes off, and after a stream restart with
+ * the buffer on its 48 kHz positions stay offset from LPIB, whatever we
+ * tried (2026-12-21: address back to 0 each read = IO_PAGE_FAULT at
+ * address 0 behind the Tsi381 bridge; one address kept = wrong readings;
+ * a new slot each read = no faults, readings flagged NOT VALID). Neither
+ * Windows (the HD Audio bus driver owns the controller; no write to
+ * DPLBASE in any capture) nor the kernel's own driver (LPIB positions for
+ * Creative's IDs) turns the buffer on, so a release build never does.
+ */
 /*
  * debugfs "readahead": how far the DMA is ahead of LPIB right now on the
  * playback streams that run, from the DMA position buffer (HD-Audio spec
  * 3.3.32: the controller writes each stream's DMA position to memory),
- * switched on for the ~30 ms this takes and off again. On demand only (the
+ * switched on for the ~30 ms this takes and off again (how, and why so:
+ * ae9_readahead_show()). On demand only (the
  * pcm_posbuf option measured it until 0.12.12): it checks SDnFIFOS against
  * the read-ahead at any format. Per stream: the least, mean and most bytes
  * ahead (samples where LPIB moved during the sample are left out), how many
@@ -4525,11 +4555,18 @@ void creative_ae9_pcm_fifo_show(struct seq_file *m, struct creative_chip *chip)
  * an upper bound of what's fetched.
  */
 #define AE9_RA_SAMPLES	4000
+/* one position array (8 bytes a stream, up to 32 streams; DPLBASE wants
+ * 128-byte alignment), and how many fit in the page */
+#define AE9_RA_SLOT	256
+#define AE9_RA_SLOTS	(PAGE_SIZE / AE9_RA_SLOT)
+/* past FIFOS + 1 by more than one 128-byte fetch at every sample: not a
+ * read-ahead */
+#define AE9_RA_MARGIN	128
 
 struct ae9_ra {
 	unsigned int base, cbl, idx, size;
 	const struct ae9_fifo *f;
-	bool run;
+	bool run, run_end;
 	unsigned int n, steady, above, moves;
 	u32 gmin, gmax, smin, smax, lmin, lmax, last_d, last_l;
 	u64 gsum;
@@ -4592,6 +4629,17 @@ static void ae9_ra_report(struct seq_file *m, const char *name, const struct ae9
 			   r->moves, r->smin, r->smax, r->lmin, r->lmax);
 	else
 		seq_printf(m, "  DMA position moved %u times\n", r->moves);
+	/* numbers that can't be a read-ahead are said so, not left to look
+	 * like one (0.15.0-rc4 printed "60848 bytes ahead", the position
+	 * 4688 bytes behind LPIB, after the stream restarted mid-read) */
+	if (!r->run_end)
+		seq_puts(m, "  NOT VALID: the stream stopped during the read: read again\n");
+	else if (r->steady < r->n / 4 * 3)
+		seq_printf(m, "  NOT VALID: only %u of %u samples steady (usually over 3200: the stream restarted during the read?): read again\n",
+			   r->steady, r->n);
+	if (r->gmin > r->size + AE9_RA_MARGIN)
+		seq_printf(m, "  NOT VALID: the DMA position was never within FIFOS + 1 + %u bytes of LPIB (least %u bytes ahead): the controller's position for this stream is off, read again\n",
+			   AE9_RA_MARGIN, r->gmin);
 }
 
 static int ae9_readahead_show(struct seq_file *m, void *v)
@@ -4607,6 +4655,7 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 	__le32 *posbuf;
 	unsigned int i, k;
 	int ret = 0;
+	struct ae9_retained_transfer *page = &chip->dma_owner->position;
 	u32 ctl;
 
 	if (chip->suspended || chip->card_gone || chip->card_hung || !chip->corb_buf) {
@@ -4614,8 +4663,7 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 		return 0;
 	}
 	mutex_lock(&ra_mutex);
-	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading) ||
-	    chip->dma_owner->position.buf)
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 		goto out;
 	if (readl(chip->hda_regs + AZX_REG_DPLBASE) & AZX_DPLBASE_ENABLE) {
 		seq_puts(m, "the DMA position buffer is on already: not touched\n");
@@ -4639,13 +4687,48 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 		seq_puts(m, "no playback stream runs: start one, then read this again\n");
 		goto out;
 	}
-	posbuf = dma_alloc_coherent(chip->dev, sz, &dma, GFP_KERNEL);
-	if (!posbuf) {
-		ret = -ENOMEM;
-		goto out;
+	/*
+	 * The position buffer goes on and off with only its enable bit; the
+	 * address it points at is always one of this page's, kept for the
+	 * card's life (dma_owner->position), never 0 and never freed
+	 * while the controller can write. This controller makes a position
+	 * write after the enable bit is off, with the streams running: with
+	 * the address then set to 0 (here after each read until 0.15.0-rc2;
+	 * also with the bit cleared first and 1-2 ms between, rc3) one read
+	 * in two to three logged AMD-Vi IO_PAGE_FAULT address=0x0 on the
+	 * Tsi381 AE-9 (rc2 A/B session 4 of 6, rc3 hammer 40 of 60,
+	 * 2026-12-21); with the address kept (rc4) none in 60. Nobody else
+	 * turns it on on this controller: not Windows (HDAudBus: no 0x70/0x74
+	 * write in any capture; CtxHda reads the link position through
+	 * GetLinkPositionRegister, FUN_0001a040/FUN_0001a0e8), not the
+	 * in-tree driver (PRESET_CTHDA has POSFIX_LPIB, so use_posbuf stays
+	 * off; where it's used, the in-tree driver sets it once and clears
+	 * the address only at chip stop, the streams stopped).
+	 * Each read uses the next 256-byte slot of the page, so the address
+	 * is a new one every read as until rc3 (whose readings were all
+	 * right): with one address for every read (rc4) the position the
+	 * controller wrote sat a constant 4688, later 10328 and 20672 bytes
+	 * behind LPIB after the stream restarted during a read, for the
+	 * reads after it too. A late write from the read before lands in its
+	 * own slot, or in this one before the first sample (the 2-3 ms).
+	 */
+	if (!page->buf) {
+		page->buf = dma_alloc_coherent(chip->dev, sz, &page->buf_dma, GFP_KERNEL);
+		if (!page->buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		page->buf_size = sz;
+		chip->ra_slot = AE9_RA_SLOTS - 1;
 	}
-	memset(posbuf, 0xff, PAGE_SIZE);
+	chip->ra_slot = (chip->ra_slot + 1) % AE9_RA_SLOTS;
+	posbuf = (__le32 *)page->buf + chip->ra_slot * (AE9_RA_SLOT / sizeof(*posbuf));
+	dma = page->buf_dma + chip->ra_slot * AE9_RA_SLOT;
+	memset(page->buf, 0xff, PAGE_SIZE);
+	wmb();
 	creative_hda_writel(chip, AZX_REG_DPUBASE, upper_32_bits(dma));
+	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma));
+	creative_hda_readl(chip, AZX_REG_DPLBASE);
 	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma) | AZX_DPLBASE_ENABLE);
 	usleep_range(2000, 3000);
 	for (i = 0; i < AE9_RA_SAMPLES; i++) {
@@ -4656,24 +4739,19 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 		if (!(i % 128))
 			cond_resched();
 	}
-	/* off before the memory goes: the read-back completes after any
-	 * position write the controller made before it (PCI ordering) */
-	creative_hda_writel(chip, AZX_REG_DPLBASE, 0);
-	creative_hda_writel(chip, AZX_REG_DPUBASE, 0);
+	/* off: the enable bit only, the address kept (above) */
+	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma));
 	ctl = creative_hda_readl(chip, AZX_REG_DPLBASE);
-	usleep_range(1000, 2000);
-	if (pci_dev_is_disconnected(chip->pci) ||
-	    (ctl != U32_MAX && !(ctl & AZX_DPLBASE_ENABLE))) {
-		dma_free_coherent(chip->dev, sz, posbuf, dma);
-	} else {
-		chip->dma_owner->position = (struct ae9_retained_transfer) {
-			.buf = posbuf, .buf_dma = dma, .buf_size = sz,
-		};
+	if ((ctl & AZX_DPLBASE_ENABLE) && !pci_dev_is_disconnected(chip->pci)) {
 		creative_ae9_dma_fault(chip);
 		atomic_inc(&chip->bdl_leaks);
 		creative_ae9_health_notify(chip);
 		ret = -EIO;
+		goto out;
 	}
+	for (k = 0; k < 2; k++)
+		r[k].run_end = r[k].run &&
+			(readl(chip->hda_regs + r[k].base + AZX_REG_SD_CTL) & SD_CTL_DMA_START);
 	ae9_ra_report(m, "playback", &r[0]);
 	ae9_ra_report(m, "optical out", &r[1]);
 out:
@@ -4686,6 +4764,11 @@ void creative_ae9_pcm_debugfs(struct creative_chip *chip)
 {
 	debugfs_create_file("readahead", 0400, chip->dbg_dir, chip, &ae9_readahead_fops);
 }
+#else
+void creative_ae9_pcm_debugfs(struct creative_chip *chip)
+{
+}
+#endif
 
 static void creative_ae9_pcm_free(struct snd_pcm *pcm);
 

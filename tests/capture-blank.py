@@ -64,7 +64,7 @@ static void test(unsigned rate, unsigned frame, unsigned period, unsigned period
     struct snd_pcm_runtime rt = {buf, period, rate, 0, frame, audio};
     struct ae9_cap_pos state = {0};
     unsigned previous = 0, delivered = 0, errors = 0;
-    unsigned target = AE9_CAP_BLANK(rate);
+    unsigned target = DIV_ROUND_UP(rate, 200);  /* 5 ms, independent of the driver macro. */
 
     memset(audio, 0, buf * frame);
     ae9_cap_pos_reset(&state);
