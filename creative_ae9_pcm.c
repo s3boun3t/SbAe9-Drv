@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
+#include <linux/iopoll.h>
 #include <linux/math64.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -23,6 +24,7 @@
 #include <sound/pcm_params.h>
 #include <sound/asoundef.h>
 #include <sound/hda_register.h>
+#include <sound/hda_verbs.h>
 
 #include "creative_ae9.h"
 
@@ -4096,6 +4098,19 @@ static int ae9_xcap_zxr_setup(struct creative_chip *chip,
 	return err;
 }
 
+static int zxr_optical_sense(struct creative_chip *chip,
+			     const struct ae9_xcap *x, u32 *sense)
+{
+	int err = zxr_card_ready(chip);
+
+	if (err)
+		return err;
+	if (READ_ONCE(chip->zxr_dbpro_unresponsive))
+		return -ENODEV;
+	return ae9_xcap_verb(chip, x, x->signal_pin, AC_VERB_GET_PIN_SENSE,
+			     0, sense);
+}
+
 static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
@@ -4140,10 +4155,20 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	if (x->signal_pin) {
 		u32 sense = 0;
 
-		err = ae9_xcap_verb(chip, x, x->signal_pin, 0xf09, 0, &sense);
-		if (err && zxr_dbpro_capture(chip, i))
-			return err;
-		st->no_signal = !err && !(sense & 0x80000000);
+		if (zxr_dbpro_capture(chip, i)) {
+			/* The receiver can still be locking after the pin wakes.
+			 * An absent carrier is valid. Only propagate read errors.
+			 */
+			read_poll_timeout(zxr_optical_sense, err,
+					  err || (sense & AC_PINSENSE_PRESENCE),
+					  10000, 100000, false, chip, x, &sense);
+			if (err)
+				return err;
+		} else {
+			err = ae9_xcap_verb(chip, x, x->signal_pin,
+					    AC_VERB_GET_PIN_SENSE, 0, &sense);
+		}
+		st->no_signal = !err && !(sense & AC_PINSENSE_PRESENCE);
 		if (st->no_signal) {
 			st->n_nosig++;
 			dev_info_ratelimited(chip->dev,
